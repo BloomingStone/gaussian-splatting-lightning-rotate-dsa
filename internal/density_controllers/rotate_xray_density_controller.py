@@ -35,17 +35,25 @@ class RotateXrayDensityController(DensityController):
 
     cull_density_threshold: float = 5e-4
 
-    # density reset 的目标密度，单位是 **activated density**（mm^-1），不是 raw logit。
+    # density reset 的压制上限与增益，单位是 **activated density**（mm^-1），不是 raw logit。
     #
-    # 背景：density_activation = MU_WATER * softplus(x)，MU_WATER = 0.002 (mm^-1)。
-    #   初始点云 GaussianInits.density = 1.0 (raw) → activated = 0.002 * softplus(1.0) ≈ 0.00263。
-    # 历史坑：density_inverse_activation 曾有一个系数 bug（写的是 x*1e3，正确应为
-    #   x / MU_WATER = x*500），导致 reset 后 density 实际被设成 0.00525（偏高 2 倍）。
-    #   经验上 0.00525 反而让 stage1 冠脉重建更好（dist_cl 0.625 vs 1.053、hd95 0.79 vs 2.46），
-    #   因此这里显式把 reset 目标密度固定为 0.00525（即旧 bug 的“歪打正着”值），
-    #   而不再复用 GaussianInits.density（≈0.00263）。
-    # 注意：本参数只影响 density reset 的目标值，不影响初始点云的 density。
-    reset_density_target: float = 0.00525
+    # reset 语义（等价于旧实现的历史有效行为）：
+    #     density_new = reset_density_scale * min(density, reset_density_min)
+    # 即先把 density 压到 reset_density_min（标准 3DGS opacity-reset 的语义），再整体
+    # 乘以 reset_density_scale 作为密度增益。
+    #
+    # 背景：
+    #   - density_activation = MU_WATER * softplus(x)，MU_WATER = 0.002 (mm^-1)。
+    #   - 初始点云 GaussianInits.density = 1.0 (raw) → activated ≈ 0.00263。
+    #   - X-ray 透射模型里 density 无上界，关掉 reset 会让 density 持续增长、把血管树
+    #     撑碎（n_branches 184 vs GT 66）。reset 的作用是周期性把 density 压回合理范围。
+    #   - 旧的 density_inverse_activation 曾有一个系数 bug（x*1e3，正确应为 x/MU_WATER），
+    #     它的实际效果等价于“压到 init 值 0.00263 后再 ×2”，即 scale=2.0 的密度增益。
+    #     这个增益恰好让偏低的 density 也向合理水平靠拢，保持血管树连续（n_branches 58）。
+    #   - 因此这里显式保留该有效策略：reset_density_min=0.002627、reset_density_scale=2.0。
+    # 注意：本组参数只影响 density reset，不影响初始点云的 density。
+    reset_density_min: float = 0.002627
+    reset_density_scale: float = 2.0
     
     max_n_gaussians: float = 1e6
 
@@ -329,11 +337,13 @@ class RotateXrayDensityControllerImpl(VanillaDensityControllerImpl):
         self.max_radii2D = self.max_radii2D[valid_points_mask]
 
     def _reset_density(self, gaussian_model, optimizers: list):
-        # 把 density 压到 reset_density_target（activated 单位，默认 0.00525），
-        # 用密度逆激活转回 raw logit 后写回。见 config 里 reset_density_target 的注释。
+        # reset 语义：density_new = reset_density_scale * min(density, reset_density_min)
+        # 先把 activated density 压到 reset_density_min，再整体乘以 reset_density_scale，
+        # 最后用密度逆激活转回 raw logit 写回。见 config 里 reset_density_min/scale 的注释。
         density = gaussian_model.get_density()
-        target = torch.full_like(density, self.config.reset_density_target)
-        density_new = gaussian_model.density_inverse_activation(torch.min(density, target))
+        target = torch.full_like(density, self.config.reset_density_min)
+        density_new_activated = self.config.reset_density_scale * torch.min(density, target)
+        density_new = gaussian_model.density_inverse_activation(density_new_activated)
         new_parameters = utils.replace_tensors_to_properties(tensors={
             "density": density_new,
         }, optimizers=optimizers)
