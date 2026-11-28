@@ -94,6 +94,11 @@ class HashGridDeformConfig(DeformWithFlowConfig):
     flow_temporal_smooth: bool = False
     flow_temporal_eps: float = 0.05
 
+    # Output scale of the d_density warp.  Default 0.001 matches the original
+    # x-ray density scale; setting it to a larger value (e.g. 1.0) removes the
+    # amplitude cap so d_density can express full contrast filling.
+    d_density_scale: float = 0.001
+
     combine_layers: int = 4
     combine_W: int = 128
 
@@ -249,7 +254,7 @@ class HashGridDefromModel(DeformWithFlowModel):
         
         self.density_warp = nn.Sequential(
             _linear(self.cfg.combine_W, 1),
-            Scale(0.001),    # limit the density to match original scale of density, which is around 0.001 for x-ray observation
+            Scale(self.cfg.d_density_scale),    # d_density amplitude; 0.001 by default (original x-ray density scale)
         )
 
         self._last_regularization: dict[str, torch.Tensor] | None = None

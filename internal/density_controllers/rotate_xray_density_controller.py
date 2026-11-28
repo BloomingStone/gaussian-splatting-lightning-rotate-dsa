@@ -45,12 +45,11 @@ class RotateXrayDensityController(DensityController):
     # 背景：
     #   - density_activation = MU_WATER * softplus(x)，MU_WATER = 0.002 (mm^-1)。
     #   - 初始点云 GaussianInits.density = 1.0 (raw) → activated ≈ 0.00263。
-    #   - X-ray 透射模型里 density 无上界，关掉 reset 会让 density 持续增长、把血管树
-    #     撑碎（n_branches 184 vs GT 66）。reset 的作用是周期性把 density 压回合理范围。
     #   - 旧的 density_inverse_activation 曾有一个系数 bug（x*1e3，正确应为 x/MU_WATER），
     #     它的实际效果等价于“压到 init 值 0.00263 后再 ×2”，即 scale=2.0 的密度增益。
     #     这个增益恰好让偏低的 density 也向合理水平靠拢，保持血管树连续（n_branches 58）。
     #   - 因此这里显式保留该有效策略：reset_density_min=0.002627、reset_density_scale=2.0。
+    #     以保证最优结果的可复现性。
     # 注意：本组参数只影响 density reset，不影响初始点云的 density。
     reset_density_min: float = 0.002627
     reset_density_scale: float = 2.0
