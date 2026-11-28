@@ -51,6 +51,13 @@ class DeformSourceWithFlow(GSParam):
 
 @dataclass
 class DeformWithFlowConfig(DefromModelConfig):
+    # Multiplicative flow: rho(x,t) = rho_static(x) * m(x,t), m in (0,1).
+    # When False (default), additive flow: rho = rho_static + d_density.
+    flow_multiplicative: bool = False
+    # Initial bias of the multiplicative flow gate sigmoid, so m starts ~1
+    # (fully filled) when a stage-2 run is initialised from a stage-1 ckpt.
+    flow_init_bias: float = 4.0
+
     def instantiate(self, *args, **kwargs) -> "DeformWithFlowModel":
         return DeformWithFlowModel(self)
     
@@ -60,8 +67,8 @@ class DeformWithFlowModel(DeformModel):
         self.cfg = cfg
     
     @override
-    @staticmethod
     def deform(
+        self,
         source: GSParam,
         deforms: Deforms
     ) -> GSParam:
@@ -70,7 +77,11 @@ class DeformWithFlowModel(DeformModel):
         rotation = GaussianTransformUtils.quat_multiply(source.rotation, deforms.d_rotation)
 
         assert isinstance(deforms, DeformsWithFlow), "DeformWithFlowModel requires deforms to be of type DeformsWithFlow"
-        
-        density = source.density + deforms.d_density
+
+        if self.cfg.flow_multiplicative:
+            # multiplicative: d_density is the flow gate m in (0,1)
+            density = source.density * deforms.d_density
+        else:
+            density = source.density + deforms.d_density
 
         return GSParam(xyz=xyz, rotation=rotation, scaling=scaling, density=density)

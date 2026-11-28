@@ -325,7 +325,7 @@ class CoronaryDeformableXrayRenderer(Renderer):
         if len(state_dict) == 0:
             print("[deform renderer] no deform model state found in checkpoint; skipping deform model initialization")
             return
-        missing, unexpected = self.deform_model.load_state_dict(state_dict)
+        missing, unexpected = self.deform_model.load_state_dict(state_dict, strict=False)
         if missing or unexpected:
             print(f"[deform renderer] deform model state loaded (missing={missing}, unexpected={unexpected})")
     

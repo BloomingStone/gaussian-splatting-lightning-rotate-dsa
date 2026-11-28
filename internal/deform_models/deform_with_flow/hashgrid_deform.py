@@ -63,6 +63,20 @@ class ScaleShift(nn.Module):
     def forward(self, x):
         return self.a * x + self.b
 
+
+class FlowGate(nn.Module):
+    """Multiplicative flow gate: m = sigmoid(x + b_init) in (0, 1).
+
+    ``b_init`` makes m start near 1 so that a stage-2 run initialised from a
+    fully-filled stage-1 checkpoint does not shrink the density at the first
+    optimisation steps (m=1 means fully filled, identical to stage 1).
+    """
+    def __init__(self, init_bias: float = 4.0):
+        super().__init__()
+        self.bias = nn.Parameter(torch.tensor(float(init_bias)))
+    def forward(self, x):
+        return torch.sigmoid(x + self.bias)
+
 @dataclass
 class HashGridDeformConfig(DeformWithFlowConfig):
     D: int = 2  # deepth for each layer of MLP
@@ -252,10 +266,18 @@ class HashGridDefromModel(DeformWithFlowModel):
         else:
             self.axial_angle_warp = None
         
-        self.density_warp = nn.Sequential(
-            _linear(self.cfg.combine_W, 1),
-            Scale(self.cfg.d_density_scale),    # d_density amplitude; 0.001 by default (original x-ray density scale)
-        )
+        if self.cfg.flow_multiplicative:
+            # multiplicative flow: m = sigmoid(linear + b_init) in (0,1);
+            # rho(x,t) = rho_static(x) * m(x,t) (see DeformWithFlowModel.deform).
+            self.density_warp = nn.Sequential(
+                _linear(self.cfg.combine_W, 1),
+                FlowGate(self.cfg.flow_init_bias),
+            )
+        else:
+            self.density_warp = nn.Sequential(
+                _linear(self.cfg.combine_W, 1),
+                Scale(self.cfg.d_density_scale),    # d_density amplitude; 0.001 by default (original x-ray density scale)
+            )
 
         self._last_regularization: dict[str, torch.Tensor] | None = None
 
@@ -396,8 +418,12 @@ class HashGridDefromModel(DeformWithFlowModel):
             else:
                 flow_temporal = None
         else:
-            # stage 1: motion-only, keep density unchanged
-            d_density = torch.zeros((xyz.shape[0], 1), device=xyz.device, dtype=xyz.dtype)
+            # stage 1: motion-only, keep density unchanged.
+            # Multiplicative flow uses m=1 (fully filled); additive uses d_density=0.
+            if self.cfg.flow_multiplicative:
+                d_density = torch.ones((xyz.shape[0], 1), device=xyz.device, dtype=xyz.dtype)
+            else:
+                d_density = torch.zeros((xyz.shape[0], 1), device=xyz.device, dtype=xyz.dtype)
             flow_temporal = None
 
         reg: dict[str, torch.Tensor] = {}

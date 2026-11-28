@@ -158,7 +158,12 @@ class DeformableXrayRendererWithFlow(CoronaryDeformableXrayRenderer):
             alpha = 1.0
         if hasattr(deforms, "d_density"):
             try:
-                deforms.d_density = deforms.d_density * alpha
+                if getattr(self.deform_model.cfg, "flow_multiplicative", False):
+                    # multiplicative: ramp m from 1 (fully filled) towards its
+                    # learned value as alpha goes 0 -> 1.
+                    deforms.d_density = 1.0 + (deforms.d_density - 1.0) * alpha
+                else:
+                    deforms.d_density = deforms.d_density * alpha
             except Exception:
                 pass
 
