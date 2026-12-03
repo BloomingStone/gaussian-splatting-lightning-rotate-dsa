@@ -175,10 +175,14 @@ flow 分支 = `embed_t_fn` / `combine_mlp` / `density_warp`
 | 拓扑 | `topo/n_endpoints` `n_junctions` `n_branches` `branch_len_mean` `w1_len` | 中心线骨架的血管树结构，对全局刚体平移不敏感 |
 | GT 参考 | `gt/n_endpoints` `gt/n_junctions` `gt/n_branches` `gt/branch_len_mean` | 便于对比预测的树结构 |
 
-> 3D 指标默认**裁剪到 label 包围盒**再算（旧独立评估脚本同样做法）。这会让
-> `hd95` 只统计血管附近的表面距离（≈0.8mm），而训练日志里未裁剪的 `hd95` 会把
-> 远处噪声算进去（≈25mm）——两者口径不同，不要混用。`dice` / `cldice` /
-> `roc_auc` / `pr_auc` 等不受影响。
+> **`hd95` 口径注意**：旧实现把 `np.diag(affine)[:3]`（**含负号**）直接传给 monai 的
+> `compute_hausdorff_distance`，负 spacing 会让距离变换错乱，输出 ≈25mm 的伪值；
+> 新实现用 `np.abs(spacing)`，同一预测得到 ≈0.84mm。因此**历史记录的 `hd95`
+> 与现在不可比**，评审建议以 `NSD` / `ASSD` / `dist_avg_cl` / `cldice` 为主。
+> （`dice` / `cldice` / `roc_auc` / `pr_auc` 不受 spacing 符号影响。）
+>
+> 3D 指标默认裁剪到 label 包围盒再算（与旧独立评估脚本做法一致）；已验证裁剪与
+> 未裁剪在 `abs` spacing 下结果完全相同，裁剪只为加速。
 
 **2D**（`evaluate_2d`，与旧 `scripts/eval/compute_artifact_metrics.py` 逐项一致）
 
@@ -222,12 +226,15 @@ golden 基准由 `scripts/make_golden.py` 生成；这些数值此前已与旧�
 |---|---|---|---|
 | dice | 0.6984 | 0.7028 | −0.63% |
 | cldice | 0.7649 | 0.7820 | −2.18% |
-| hd95 | 25.28 | 25.40 | −0.49% |
+| hd95 ¹ | 25.28 | 25.40 | −0.49% |
 | pr_auc | 0.7707 | 0.7585 | +1.62% |
 | roc_auc | 0.9867 | 0.9777 | +0.92% |
 | soft_dice | 0.4585 | 0.4362 | +5.12% |
 | dist_avg_cl | 0.8069 | 1.0526 | −23.3%（更优） |
 | hd95_cl | 2.152 | 3.851 | −44.1%（更优） |
+
+¹ `hd95` 这一行是用**旧实现的负 spacing 约定**复算得到的，仅用于证明新实现能逐位复现
+旧行为；采用正确的 `abs(spacing)` 后同一预测的 `hd95` 是 0.84mm（见 §6.5 说明）。
 
 复现命令：`scripts/verify_stage1_metrics.py --ckpt <stage1 ckpt>`。
 训练日志：`loss 0.0594 → 0.0239`，val PSNR 28.54 / SSIM 0.9559，17624 高斯。
@@ -255,9 +262,10 @@ golden 基准由 `scripts/make_golden.py` 生成；这些数值此前已与旧�
 | `hd95` | 0.8378 | | `n_branches` | 74（GT 66） |
 | `pr_auc` | 0.7707 | | `n_junctions` | 28（GT 32） |
 | `roc_auc` | 0.9867 | | `w1_len` | 3.576 |
+| `hd95_cl` | 2.152 | | `branch_len_mean` | 12.20（GT 15.28） |
 
-GT 骨架：18 端点 / 32 分叉 / 66 分支，平均分支长 15.28 mm；预测 12.20 mm。
-这些数值与旧 `compute_shape_metrics.py` 在同一 volume 上**逐项完全一致**。
+GT 骨架：18 端点 / 32 分叉 / 66 分支，平均分支长 15.28 mm。
+这组数值与旧 `compute_shape_metrics.py` 在同一 volume 上**逐项完全一致**。
 
 ## 9. 交付 / C++ 重写要点
 
