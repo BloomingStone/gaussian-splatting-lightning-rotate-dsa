@@ -70,10 +70,20 @@ class FlowGate(nn.Module):
     ``b_init`` makes m start near 1 so that a stage-2 run initialised from a
     fully-filled stage-1 checkpoint does not shrink the density at the first
     optimisation steps (m=1 means fully filled, identical to stage 1).
+
+    The bias defaults to a *frozen* buffer (not a learnable parameter): a
+    learnable bias gets pushed negative by the sparse early-frame gradients,
+    which collapses m towards 0 globally and wipes out the vessels.  Only the
+    Linear output x is optimised, so m's baseline stays anchored at the filled
+    state.  Set ``learnable_bias=True`` to let the baseline shift (e.g. for
+    vessels with different filling dynamics such as the RCA).
     """
-    def __init__(self, init_bias: float = 4.0):
+    def __init__(self, init_bias: float = 4.0, learnable_bias: bool = False):
         super().__init__()
-        self.bias = nn.Parameter(torch.tensor(float(init_bias)))
+        if learnable_bias:
+            self.bias = nn.Parameter(torch.tensor(float(init_bias)))
+        else:
+            self.register_buffer("bias", torch.tensor(float(init_bias)))
     def forward(self, x):
         return torch.sigmoid(x + self.bias)
 
@@ -271,7 +281,7 @@ class HashGridDefromModel(DeformWithFlowModel):
             # rho(x,t) = rho_static(x) * m(x,t) (see DeformWithFlowModel.deform).
             self.density_warp = nn.Sequential(
                 _linear(self.cfg.combine_W, 1),
-                FlowGate(self.cfg.flow_init_bias),
+                FlowGate(self.cfg.flow_init_bias, self.cfg.flow_learnable_bias),
             )
         else:
             self.density_warp = nn.Sequential(

@@ -183,7 +183,13 @@ class RotateXrayMetricsImpl(CommonImageMetricImpl):
         # we assume the deforms follow a normal distribution. 
         # This is to avoid under-estimate the density for points with high uncertainty.
         d_density_upper= d_density_mean + 2 * d_density_std
-        d_density_upper_avg = d_density_upper.mean()
+        flow_mult = getattr(getattr(getattr(pl_module, "renderer", None), "deform_model", None), "cfg", None)
+        if flow_mult is not None and getattr(flow_mult, "flow_multiplicative", False):
+            # multiplicative flow: d_density is the gate m in (0,1); monitor the
+            # under-filling magnitude (1 - m) instead of the additive upper bound.
+            d_density_upper_avg = (1.0 - d_density_mean).mean()
+        else:
+            d_density_upper_avg = d_density_upper.mean()
 
         # soft gate: penalize |d_density| where the base density is low, so that
         # the learned flow is confined to high-density (vessel) regions.

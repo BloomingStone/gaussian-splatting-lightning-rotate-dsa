@@ -82,8 +82,15 @@ class DeformableXrayRendererWithFlow(CoronaryDeformableXrayRenderer):
         # we assume the deforms follow a normal distribution. 
         # This is to avoid under-estimate the density for points with high uncertainty.
         if getattr(self.deform_model_config, "enable_flow", True):
-            d_density_upper= deforms_mean["d_density"].abs() + 2 * deforms_var["d_density"].sqrt()
-            coronary_density = d_density_upper[mask]
+            if getattr(self.deform_model_config, "flow_multiplicative", False):
+                # multiplicative flow: gs.density is already rho_static * m
+                # (current-frame coronary density), use it directly.
+                coronary_density = gs.density[mask]
+            else:
+                # additive flow: d_density is a density increment; use mean+2*std
+                # as the uncertainty-aware flow-strength upper bound.
+                d_density_upper = deforms_mean["d_density"].abs() + 2 * deforms_var["d_density"].sqrt()
+                coronary_density = d_density_upper[mask]
         else:
             # stage 1 (motion-only): no flow, visualize the reconstructed static coronary
             coronary_density = gs.density[mask]

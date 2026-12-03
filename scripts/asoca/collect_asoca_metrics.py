@@ -116,22 +116,26 @@ def collect_l1(root: Path, out_csv: Path, shape_dir: Path | None = None) -> None
     print(f"[L1] {len(rows)} cases -> {out_csv}")
 
 
-def collect_l2(root: Path, out_csv: Path, shape_dir: Path | None = None) -> None:
-    stage1_variants = ["spike", "abl-noscale", "abl-noconc", "abl-nodeform"]
+def collect_l2(root: Path, out_csv: Path, shape_dir: Path | None = None,
+               shape_dir2: Path | None = None) -> None:
+    stage1_variants = ["spike", "abl-noscale", "abl-noconc", "abl-nodeform",
+                       "noconc-noscale", "noconc-nodeform"]
+    new_variants = {"noconc-noscale", "noconc-nodeform"}
     stage2_variants = ["base", "base-gate", "joint"]
     rows = []
     cases = sorted({p.name.rsplit("_", 1)[0] for p in root.glob("asoca-normal__*")
                     if p.is_dir() and not p.name.endswith(".log")})
 
     for case in cases:
-        # stage1 消融 4 变体 (3D)
+        # stage1 消融 6 变体 (3D)
         for v in stage1_variants:
             row = {"case": case, "stage": "stage1", "variant": v}
             m3 = load_json(root / f"{case}_{v}" / "vol3d" / "metrics3d.json")
             if m3:
                 get_s1_3d(row, m3)
-            if shape_dir is not None:
-                row.update(load_shape_metrics(shape_dir, case, v))
+            sd = shape_dir2 if (v in new_variants and shape_dir2 is not None) else shape_dir
+            if sd is not None:
+                row.update(load_shape_metrics(sd, case, v))
             rows.append(row)
         # stage2 消融 3 变体 (2D)；base-gate 引用 L1 stage2
         for v in stage2_variants:
@@ -160,6 +164,8 @@ def main():
     ap.add_argument("--out-dir", default="scripts/asoca_results")
     ap.add_argument("--shape-dir", default=None,
                     help="shape JSON 目录（默认 scripts/asoca_results/shape）")
+    ap.add_argument("--shape-dir2", default=None,
+                    help="新变体 shape JSON 目录（默认 scripts/asoca_results/shape_new）")
     ap.add_argument("--l1-only", action="store_true")
     ap.add_argument("--l2-only", action="store_true")
     args = ap.parse_args()
@@ -169,10 +175,13 @@ def main():
     shape_dir = Path(args.shape_dir) if args.shape_dir else (out_dir / "shape")
     if not shape_dir.is_dir():
         shape_dir = None
+    shape_dir2 = Path(args.shape_dir2) if args.shape_dir2 else (out_dir / "shape_new")
+    if not shape_dir2.is_dir():
+        shape_dir2 = None
     if not args.l2_only:
         collect_l1(root / "l1", out_dir / "asoca_metrics_l1.csv", shape_dir)
     if not args.l1_only:
-        collect_l2(root / "l2", out_dir / "asoca_metrics_l2.csv", shape_dir)
+        collect_l2(root / "l2", out_dir / "asoca_metrics_l2.csv", shape_dir, shape_dir2)
 
 
 if __name__ == "__main__":

@@ -100,11 +100,13 @@ run_stage2_ablation() {
 
 run_case() {
     local case="$1"
-    # stage1 消融（4 变体）
-    run_stage1_ablation "$case" spike        0.0   0.0   0 || true
-    run_stage1_ablation "$case" abl-noscale  0.212 0.0   1 || true
-    run_stage1_ablation "$case" abl-noconc   0.0   1.851 1 || true
-    run_stage1_ablation "$case" abl-nodeform 0.212 1.851 0 || true
+    # stage1 消融（6 变体：以 noconc 为新 baseline，进一步分解 scale / deform 边际贡献）
+    run_stage1_ablation "$case" spike            0.0   0.0   0 || true
+    run_stage1_ablation "$case" abl-noscale      0.212 0.0   1 || true
+    run_stage1_ablation "$case" abl-noconc       0.0   1.851 1 || true
+    run_stage1_ablation "$case" abl-nodeform     0.212 1.851 0 || true
+    run_stage1_ablation "$case" noconc-noscale   0.0   0.0   1 || true
+    run_stage1_ablation "$case" noconc-nodeform  0.0   1.851 0 || true
 
     # stage2 消融（3 变体；joint 从零训，base 从 stage1 pper4 训）
     # base      : full(180帧) + 无gate（STAGE2_CFG 默认无 smooth）

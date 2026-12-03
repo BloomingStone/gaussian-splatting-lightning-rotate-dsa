@@ -57,6 +57,11 @@ class DeformWithFlowConfig(DefromModelConfig):
     # Initial bias of the multiplicative flow gate sigmoid, so m starts ~1
     # (fully filled) when a stage-2 run is initialised from a stage-1 ckpt.
     flow_init_bias: float = 4.0
+    # If True, the flow gate bias is a learnable parameter instead of a frozen
+    # buffer.  A frozen bias anchors m's baseline at the filled state (stable on
+    # LCA); a learnable bias lets the baseline shift, which may help vessels with
+    # different filling dynamics (RCA) but can re-introduce collapse.
+    flow_learnable_bias: bool = False
 
     def instantiate(self, *args, **kwargs) -> "DeformWithFlowModel":
         return DeformWithFlowModel(self)

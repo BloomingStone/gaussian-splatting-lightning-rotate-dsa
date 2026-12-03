@@ -3,7 +3,7 @@
 # 每个 seed 串行: stage1(20000) -> stage2(10000, init from stage1) -> joint(20000) -> grid eval。
 # 用法: bash scripts/run_example_grids_reseed.sh <gpu> <seed> <seed2> ...
 set -u
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 
 GPU="$1"; shift
 SEEDS=("$@")
@@ -18,12 +18,19 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 run_seed() {
     local seed="$1"
     local base="outputs/dev_grid_views/example_grids_reseed/seed${seed}"
+    local name="dev_grid_views/example_grids_reseed/seed${seed}"   # -n 相对 outputs/
 
-    log "=== seed $seed stage1 训练 ==="
-    CUDA_VISIBLE_DEVICES=$GPU $PY main.py fit --config "$STAGE1_CFG" --data.path "$DATA" \
-        -n "$base/stage1" --overwrite_output --seed_everything "$seed" \
-        > "outputs/dev_grid_views/example_grids_reseed/seed${seed}_stage1.log" 2>&1 \
-        || { log "!! seed $seed stage1 FAILED"; return 1; }
+    # stage1 幂等：已有 ckpt 则跳过训练
+    local s1ckpt_pre=$(ls -t "$base/stage1/checkpoints/"*.ckpt 2>/dev/null | head -1)
+    if [ -z "$s1ckpt_pre" ]; then
+        log "=== seed $seed stage1 训练 ==="
+        CUDA_VISIBLE_DEVICES=$GPU $PY main.py fit --config "$STAGE1_CFG" --data.path "$DATA" \
+            -n "$name/stage1" --overwrite_output --seed_everything "$seed" \
+            > "outputs/dev_grid_views/example_grids_reseed/seed${seed}_stage1.log" 2>&1 \
+            || { log "!! seed $seed stage1 FAILED"; return 1; }
+    else
+        log "seed $seed stage1 已有 ckpt，跳过"
+    fi
 
     local s1ckpt=$(ls -t "$base/stage1/checkpoints/"*.ckpt 2>/dev/null | head -1)
     [ -z "$s1ckpt" ] && { log "!! seed $seed stage1 无 ckpt"; return 1; }
@@ -32,13 +39,13 @@ run_seed() {
     CUDA_VISIBLE_DEVICES=$GPU $PY main.py fit --config "$STAGE2_CFG" --data.path "$DATA" \
         --model.initialize_from "$base/stage1" \
         --data.parser.init_args.spliter.init_args.end_frame 180 \
-        -n "$base/stage2" --overwrite_output --seed_everything "$seed" \
+        -n "$name/stage2" --overwrite_output --seed_everything "$seed" \
         > "outputs/dev_grid_views/example_grids_reseed/seed${seed}_stage2.log" 2>&1 \
         || { log "!! seed $seed stage2 FAILED"; return 1; }
 
     log "=== seed $seed joint 训练 ==="
     CUDA_VISIBLE_DEVICES=$GPU $PY main.py fit --config "$JOINT_CFG" --data.path "$DATA" \
-        -n "$base/joint" --overwrite_output --seed_everything "$seed" \
+        -n "$name/joint" --overwrite_output --seed_everything "$seed" \
         > "outputs/dev_grid_views/example_grids_reseed/seed${seed}_joint.log" 2>&1 \
         || { log "!! seed $seed joint FAILED"; return 1; }
 

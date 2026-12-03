@@ -102,6 +102,11 @@ MetaT = XrayRendererOuputs.MetaTypes
 @dataclass
 class DeformableRendererOptimizationConfig:
     lr: float = 1e-3
+    # Optional separate learning rate for the t-guided flow branch
+    # (embed_t_fn / combine_mlp / density_warp).  When None, the flow branch
+    # shares ``lr`` with the motion branch.  Set it (e.g. 5e-4) to train the
+    # multiplicative flow gate m with a lower lr while keeping motion at 1e-3.
+    flow_lr: float | None = None
     max_steps: int = 40_000
     lr_final_factor: float = 0.002
     eps: float = 1e-8
@@ -325,6 +330,15 @@ class CoronaryDeformableXrayRenderer(Renderer):
         if len(state_dict) == 0:
             print("[deform renderer] no deform model state found in checkpoint; skipping deform model initialization")
             return
+        # Stage-1 flow weights are random because enable_flow=False. Skip them
+        # when starting a multiplicative-flow stage from a stage-1 ckpt.
+        if getattr(self.deform_model_config, "flow_multiplicative", False):
+            flow_prefixes = ("embed_t_fn.", "combine_mlp.", "density_warp.")
+            state_dict = {
+                k: v for k, v in state_dict.items()
+                if not k.startswith(flow_prefixes)
+            }
+            print("[deform renderer] multiplicative flow: skipping untrained flow branch weights")
         missing, unexpected = self.deform_model.load_state_dict(state_dict, strict=False)
         if missing or unexpected:
             print(f"[deform renderer] deform model state loaded (missing={missing}, unexpected={unexpected})")
@@ -334,11 +348,29 @@ class CoronaryDeformableXrayRenderer(Renderer):
         if len(params) == 0:
             return None, None
 
+        flow_lr = getattr(self.optimization_config, "flow_lr", None)
+        if flow_lr is not None and flow_lr != self.optimization_config.lr:
+            # split flow-branch params (lower lr) from the motion-branch params
+            flow_prefixes = getattr(self.deform_model, "_flow_param_prefixes", lambda: ())()
+            flow_params: list[nn.Parameter] = []
+            other_params: list[nn.Parameter] = []
+            for name, p in self.deform_model.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if name.startswith(flow_prefixes):
+                    flow_params.append(p)
+                else:
+                    other_params.append(p)
+            param_groups = []
+            if other_params:
+                param_groups.append({"params": other_params, "name": "deform_motion", "lr": self.optimization_config.lr})
+            if flow_params:
+                param_groups.append({"params": flow_params, "name": "deform_flow", "lr": flow_lr})
+        else:
+            param_groups = [{"params": params, "name": "deform"}]
+
         optimizer = Adam(
-            [{
-                "params": params,
-                "name": "deform",
-            }],
+            param_groups,
             lr=self.optimization_config.lr,
             eps=self.optimization_config.eps,
         )

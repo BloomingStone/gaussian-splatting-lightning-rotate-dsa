@@ -86,6 +86,9 @@ model:
       optimization_config:
         enable_ast: true
         density_ramp_steps: 2000
+        # Multiplicative flow m(x,t) collapses (m→0) at lr=1e-3 on real data;
+        # 5e-4 is the largest stable lr (see LR sweep on Normal_01).
+        lr: 0.0005
       deform_model_config:
         class_path: internal.deform_models.deform_with_flow.HashGridDeformConfig
         init_args:
@@ -98,6 +101,8 @@ model:
           phase_periodic: true
           enable_flow: true
           freeze_motion: true
+          # rho(x,t) = rho_static(x) * m(x,t), m in (0,1)
+          flow_multiplicative: true
           d_scaling_min: -0.5
           flow_temporal_smooth: false
           flow_temporal_eps: 0.05
@@ -108,7 +113,9 @@ model:
       w_gray_loss: 1.0
       w_ssim_loss: 1.0
       w_d_density: 0.0
-      w_flow_gate: 1.0
+      # Gate 惩罚低密度区 |d_density|，在乘法语义下 d_density=m∈(0,1)，
+      # 会额外把背景/早期帧的 m 往下压。LR sweep 验证乘法 flow 应关闭 gate。
+      w_flow_gate: 0.0
       flow_gate_quantile: 0.5
       flow_gate_sharpness: 10.0
       w_flow_spatial_smooth: 0.0
