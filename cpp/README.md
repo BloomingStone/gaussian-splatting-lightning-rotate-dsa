@@ -1,6 +1,9 @@
 # xray_gs C++ 移植
 
-Python 侧 `xray_gs` 的 C++ 实现。实现契约见 [`../docs/cpp_spec.md`](../docs/cpp_spec.md)。
+Python 侧 `xray_gs` 的 C++ 实现。
+
+- 实现契约：[`../docs/cpp_spec.md`](../docs/cpp_spec.md)
+- 完整计划与风险清单：[`../docs/cpp_plan.md`](../docs/cpp_plan.md)
 
 ## 当前进度
 
