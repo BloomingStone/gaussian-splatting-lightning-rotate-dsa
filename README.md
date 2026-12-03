@@ -160,6 +160,47 @@ flow 分支 = `embed_t_fn` / `combine_mlp` / `density_warp`
     export/label_t0.500_p0.000.nii.gz
 ```
 
+## 6.5 评估指标
+
+`python -m xray_gs eval` 一次输出 2D + 3D 全部指标（`--2d` / `--3d` 可单独选）。
+
+**3D**（`evaluate_3d`，与旧 `scripts/eval/compute_shape_metrics.py` 逐项一致）
+
+| 分组 | 指标 | 说明 |
+|---|---|---|
+| 分割 | `seg/dice` `precision` `recall` `hd95` | 体素级重叠与表面距离 |
+| | `seg/cldice` `dist_avg_cl` `hd95_cl` | 中心线 Dice / 中心线平均距离 / HD95 |
+| 密度 | `density/soft_dice` `roc_auc` `pr_auc` | 连续密度体质量 |
+| 形状 | `shape/NSD1` `shape/NSD2` `shape/assd` | τ mm 容差表面 Dice（对轻微错位宽容）/ 平均对称表面距离 |
+| 拓扑 | `topo/n_endpoints` `n_junctions` `n_branches` `branch_len_mean` `w1_len` | 中心线骨架的血管树结构，对全局刚体平移不敏感 |
+| GT 参考 | `gt/n_endpoints` `gt/n_junctions` `gt/n_branches` `gt/branch_len_mean` | 便于对比预测的树结构 |
+
+> 3D 指标默认**裁剪到 label 包围盒**再算（旧独立评估脚本同样做法）。这会让
+> `hd95` 只统计血管附近的表面距离（≈0.8mm），而训练日志里未裁剪的 `hd95` 会把
+> 远处噪声算进去（≈25mm）——两者口径不同，不要混用。`dice` / `cldice` /
+> `roc_auc` / `pr_auc` 等不受影响。
+
+**2D**（`evaluate_2d`，与旧 `scripts/eval/compute_artifact_metrics.py` 逐项一致）
+
+| 分组 | 指标 | 说明 |
+|---|---|---|
+| 整体 | `2d/psnr` `2d/ssim` | 整图重建质量 |
+| 血管区域 | `2d/v_psnr` `2d/v_ssim` `2d/v_l1` | **label 掩码内**计算，冠脉在整图中占比极小，这组才反映血管重建质量 |
+| 伪影 | `2d/edge_sharpness` | GT 强边缘处梯度比，偏低 = 错位 / 重影 / 模糊 |
+| | `2d/spike_score` | 背景高频能量比，偏高 = 针状尖刺 |
+| | `2d/ghost_score` | 边缘法向剖面暗谷比例，>0 = 重影 |
+| | `2d/edge_contrast` | 边缘对比度比，<1 = 欠重建模糊 |
+
+```bash
+# 全部指标
+pixi run python -m xray_gs eval --config configs/xray_gs/stage1.yaml \
+    --ckpt <ckpt> --json outputs/eval_stage1.json
+
+# 只要 3D，多阈值 + 自定义 NSD 容差
+pixi run python -m xray_gs eval --config ... --ckpt <ckpt> --3d \
+    --threshold 0.02 0.0344 0.05 --tau 1.0 2.0
+```
+
 ## 7. 测试
 
 ```bash
@@ -190,6 +231,33 @@ golden 基准由 `scripts/make_golden.py` 生成；这些数值此前已与旧�
 
 复现命令：`scripts/verify_stage1_metrics.py --ckpt <stage1 ckpt>`。
 训练日志：`loss 0.0594 → 0.0239`，val PSNR 28.54 / SSIM 0.9559，17624 高斯。
+
+### 2D 指标（grid 验证集 90 张，`python -m xray_gs eval`）
+
+| 指标 | 数值 | | 指标 | 数值 |
+|---|---|---|---|---|
+| `psnr` | 30.57 | | `v_psnr` | 28.81 |
+| `ssim` | 0.9569 | | `v_ssim` | 0.8943 |
+| `v_l1` | 0.0352 | | `edge_sharpness` | 1.030 |
+| `spike_score` | 0.285 | | `ghost_score` | 0.0457 |
+| `edge_contrast` | 1.053 | | | |
+
+（`v_*` 为血管区域指标；`edge_sharpness`/`edge_contrast` 接近 1 表示与 GT
+锐度相当，`ghost_score` 0.046 表示约 4.6% 的 GT 边缘剖面出现双边缘。）
+
+### 3D 指标（裁剪到 label bbox，阈值 0.0344）
+
+| 指标 | 值 | | 指标 | 值 |
+|---|---|---|---|---|
+| `dice` | 0.6984 | | `NSD1` | 0.9827 |
+| `cldice` | 0.7655 | | `NSD2` | 0.9905 |
+| `dist_avg_cl` | 0.8069 | | `assd` | 0.4049 |
+| `hd95` | 0.8378 | | `n_branches` | 74（GT 66） |
+| `pr_auc` | 0.7707 | | `n_junctions` | 28（GT 32） |
+| `roc_auc` | 0.9867 | | `w1_len` | 3.576 |
+
+GT 骨架：18 端点 / 32 分叉 / 66 分支，平均分支长 15.28 mm；预测 12.20 mm。
+这些数值与旧 `compute_shape_metrics.py` 在同一 volume 上**逐项完全一致**。
 
 ## 9. 交付 / C++ 重写要点
 

@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from xray_gs.config import load_config
-from xray_gs.evaluate import evaluate_3d
+from xray_gs.evaluate import evaluate_2d, evaluate_3d
 from xray_gs.export import export_volume
 from xray_gs.trainer import Trainer
 
@@ -45,10 +45,36 @@ def test_train_export_metrics(tmp_path):
     assert vol.shape == tuple(int(x) for x in trainer.meta.volume_size)
     spacing = np.abs(np.diag(trainer.meta.centering_affine)[:3])
     res = evaluate_3d(vol, trainer.meta.label_3d_info.data, spacing)
-    for key in ("seg/dice", "seg/cldice", "shape/NSD1", "shape/assd",
-                "topo/w1_len", "density/pr_auc"):
+    for key in (
+        # 分割 / 密度
+        "seg/dice", "seg/cldice", "seg/hd95", "seg/dist_avg_cl", "seg/hd95_cl",
+        "density/soft_dice", "density/roc_auc", "density/pr_auc",
+        # 形状
+        "shape/NSD1", "shape/NSD2", "shape/assd",
+        # 拓扑
+        "topo/n_endpoints", "topo/n_junctions", "topo/n_branches",
+        "topo/branch_len_mean", "topo/w1_len",
+        # GT 参考
+        "gt/n_endpoints", "gt/n_junctions", "gt/n_branches", "gt/branch_len_mean",
+    ):
         assert key in res, f"缺少指标 {key}"
     assert 0.0 <= res["seg/dice"] <= 1.0
+    assert 0.0 <= res["shape/NSD1"] <= 1.0
+
+    # 多阈值时自动加 thd- 前缀
+    res2 = evaluate_3d(vol, trainer.meta.label_3d_info.data, spacing,
+                       threshold=[0.02, 0.05])
+    assert "thd-0.02/seg/dice" in res2 and "thd-0.05/seg/dice" in res2
+    assert "density/pr_auc" in res2       # 密度指标不随阈值变化
+
+    # 2D 指标（grid 验证集，取 2 张够快）
+    res2d = evaluate_2d(trainer, max_batches=2)
+    for key in ("2d/psnr", "2d/ssim", "2d/v_psnr", "2d/v_ssim", "2d/v_l1",
+                "2d/edge_sharpness", "2d/spike_score", "2d/ghost_score",
+                "2d/edge_contrast", "2d/n_images"):
+        assert key in res2d, f"缺少 2D 指标 {key}"
+    assert res2d["2d/n_images"] == 2.0
+    assert 0.0 <= res2d["2d/ssim"] <= 1.0
 
 
 @requires_cuda

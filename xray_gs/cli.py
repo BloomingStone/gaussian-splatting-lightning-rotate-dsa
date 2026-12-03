@@ -4,7 +4,7 @@
 
     python -m xray_gs train  --config configs/xray_gs/stage1.yaml [--max-steps N] [--out-dir DIR]
     python -m xray_gs export --config ... --ckpt path [--time 0.5] [--phase 0.0]
-    python -m xray_gs eval   --config ... --ckpt path [--max-batches N]
+    python -m xray_gs eval   --config ... --ckpt path [--2d] [--3d] [--max-batches N]
     python -m xray_gs viewer --config ... --ckpt path [--port 8080]
 """
 
@@ -47,10 +47,22 @@ def main(argv=None) -> None:
     p_export.add_argument("--phase", type=float, default=0.0)
     p_export.add_argument("--threshold", type=float, default=0.0344)
 
-    p_eval = sub.add_parser("eval", help="评估（2D grid）")
+    p_eval = sub.add_parser("eval", help="评估（2D grid / 3D volume）")
     p_eval.add_argument("--config", required=True)
     p_eval.add_argument("--ckpt", required=True)
-    p_eval.add_argument("--max-batches", type=int, default=0)
+    p_eval.add_argument("--2d", dest="do_2d", action="store_true", default=None,
+                        help="只/也计算 2D 指标（不指定 --2d --3d 时两者都算）")
+    p_eval.add_argument("--3d", dest="do_3d", action="store_true", default=None,
+                        help="只/也计算 3D 指标")
+    p_eval.add_argument("--max-batches", type=int, default=0,
+                        help="2D 评估最多用多少个 batch（0=全部）")
+    p_eval.add_argument("--time", type=float, default=0.5, help="3D 评估的 time")
+    p_eval.add_argument("--phase", type=float, default=0.0, help="3D 评估的 phase")
+    p_eval.add_argument("--threshold", type=float, nargs="+", default=[0.0344],
+                        help="3D 二值化阈值，可给多个")
+    p_eval.add_argument("--tau", type=float, nargs="+", default=[1.0, 2.0],
+                        help="NSD 容差（mm）")
+    p_eval.add_argument("--json", default=None, help="把结果写到 json 文件")
 
     p_view = sub.add_parser("viewer", help="启动网页可视化")
     p_view.add_argument("--config", required=True)
@@ -76,12 +88,40 @@ def main(argv=None) -> None:
         print(json.dumps(paths, indent=2), flush=True)
 
     elif args.cmd == "eval":
-        from .evaluate import evaluate_2d
+        import numpy as np
+
+        from .evaluate import evaluate_2d, evaluate_3d
         from .trainer import Trainer
+
         cfg.init_from = args.ckpt
         trainer = Trainer(cfg)
-        res = evaluate_2d(trainer, max_batches=args.max_batches)
-        print(json.dumps(res, indent=2), flush=True)
+
+        # 未显式指定时两者都算
+        do_2d = True if args.do_2d is None and args.do_3d is None else bool(args.do_2d)
+        do_3d = True if args.do_2d is None and args.do_3d is None else bool(args.do_3d)
+
+        res: dict[str, float] = {}
+        if do_2d:
+            res.update(evaluate_2d(trainer, max_batches=args.max_batches))
+        if do_3d:
+            meta = trainer.meta
+            if meta.label_3d_info is None:
+                print("[eval] 无 3D label，跳过 3D 指标", flush=True)
+            else:
+                vol = trainer.extract_volume(args.time, args.phase)
+                spacing = np.abs(np.diag(meta.centering_affine)[:3])
+                res.update(evaluate_3d(
+                    vol, meta.label_3d_info.data, spacing,
+                    threshold=args.threshold if len(args.threshold) > 1
+                    else float(args.threshold[0]),
+                    tau=args.tau))
+
+        print(json.dumps(res, indent=2, ensure_ascii=False), flush=True)
+        if args.json:
+            from pathlib import Path
+            Path(args.json).write_text(
+                json.dumps(res, indent=2, ensure_ascii=False))
+            print(f"[eval] saved -> {args.json}", flush=True)
 
     elif args.cmd == "viewer":
         from .trainer import Trainer
