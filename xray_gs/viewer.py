@@ -335,15 +335,10 @@ class XRayViewer:
         import os
 
         os.makedirs(self.config.output_dir, exist_ok=True)
-        try:
-            import torchvision
-            torchvision.utils.save_image(image.cpu(), out)
-            print(f"[viewer] saved {out}")
-        except Exception:
-            import imageio.v2 as imageio
-            arr = (image.permute(1, 2, 0).cpu().numpy() * 255).astype(np.uint8)
-            imageio.imwrite(out, arr)
-            print(f"[viewer] saved {out}")
+        import torchvision
+
+        torchvision.utils.save_image(image.cpu(), out)
+        print(f"[viewer] saved {out}")
 
     # -- GUI -----------------------------------------------------------
     def _setup_gui(self, server: viser.ViserServer) -> None:

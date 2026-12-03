@@ -3,99 +3,66 @@ requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
-include = ["internal*", "utils*"]
+include = ["xray_gs*"]
 
 [project]
-name = "gaussian-splatting-lightning"
-dynamic = ["version"]
+name = "xray-gs"
+version = "0.1.0"
+description = "静态 / 动态 X 射线高斯重建（去 Lightning 的精简实现）"
 requires-python = ">=3.10"
 dependencies = ["monai"]
 
-[project.scripts]   # run with `gs-fit`, `gs-val`, etc. (installed as command line scripts, must activate env shell first)
-gs-fit = "internal.entrypoints.gspl:cli_fit"
-gs-val = "internal.entrypoints.gspl:cli_val"
-gs-test = "internal.entrypoints.gspl:cli_test"
-gs-predict = "internal.entrypoints.gspl:cli_predict"
+[project.scripts]
+xray-gs = "xray_gs.cli:main"
 
-gs-viewer = "internal.entrypoints.viewer:cli"
-
+# ---------------------------------------------------------------------------
+# pixi 环境
+# ---------------------------------------------------------------------------
 [tool.pixi.workspace]
 channels = ["conda-forge"]
 platforms = [{ subdir = "linux-64", cuda = "12" }]
 
-[tool.pixi.tasks]   # run with `pixi run <task-name>` (activate env and run the command)
-gs-fit = "python main.py fit"
-gs-val = "python main.py validate"
-gs-test = "python main.py test"
-gs-predict = "python main.py predict"
+[tool.pixi.tasks]
+train = "python -m xray_gs train --config configs/xray_gs/stage1.yaml"
+export = "python -m xray_gs export"
+eval = "python -m xray_gs eval"
+viewer = "python -m xray_gs viewer"
+test = "python -m pytest tests/ -q"
 
 [tool.pixi.dependencies]
 cuda-version = "12.4.*"
 cuda-toolkit = "12.4.*"
 pytorch-gpu = "*"
 torchvision = "*"
-wandb = ">=0.21.1,<0.22"
-viser = ">=0.2.23,<0.3"
+numpy = "*"
+scipy = "*"
+pyyaml = "*"
 matplotlib = ">=3.9.1,<4"
-mediapy = ">=1.2.4,<2"
-splines = ">=0.3.3,<0.4"
-tensorboard = ">=2.20.0,<3"
-einops = ">=0.8.1,<0.9"
-notebook = "*"
 nibabel = ">=5.3.2,<6"
-pyvista = ">=0.46.3,<0.47"
 monai = ">=1.5.1,<2"
-pytest = ">=9.0.3,<9.1"
-cyclopts = ">=4.10.1,<5"
-cupy = ">=13.0.0"
+scikit-image = ">=0.24"
+viser = ">=0.2.23,<0.3"
+tqdm = "*"
 setuptools = "<82"
-scikit-learn = ">=1.8.0,<2"
-e3nn = ">=0.6.0,<0.7"
-tifffile = ">=2026.3.3,<2027"
-rich = ">=14.0.0,<15"
-pydicom = ">=3.0.2,<4"
-optuna = ">=5.1.0,<6"
+pytest = ">=9.0.3,<9.1"
 
 [tool.pixi.pypi-options]
 no-build-isolation = [
-    "diff_gaussian_rasterization",
-    "simple-knn",
     "tinycudann",
-    "gsplat",
-    "fused_ssim",
     "xray-gaussian-rasterization-voxelization",
 ]
 
 [tool.pixi.pypi-dependencies]
-gaussian-splatting-lightning = { path = ".", editable = true }
+xray-gs = { path = ".", editable = true }
 tinycudann = { git = "https://github.com/NVlabs/tiny-cuda-nn.git", subdirectory = "bindings/torch", rev = "68d4f0f1f81fa9085fff66077d9966c8323095bc" }
-fused_ssim = { git = "https://github.com/rahul-goel/fused-ssim.git", branch = "main" }
-opencv-python-headless = ">=4.11.0.86,<5"
-lightning = { version = ">=2.5.5,<3", extras = ["pytorch-extra"] }
-jaxtyping = "*"
-astra-toolbox = ">=2.4.1, <3"
-odl = "*"
 
-[tool.pixi.feature.vanilla-gs-rasterization.pypi-dependencies]
-diff_gaussian_rasterization = { git = "https://github.com/BloomingStone/diff-gaussian-rasterization.git", branch = "main" }
-
-# [tool.pixi.feature.x-gs-rasterization.pypi-dependencies]
-# diff_gaussian_rasterization = { git = "https://github.com/BloomingStone/diff-gaussian-rasterization.git", branch = "X-Gaussian" }
-# 
-# [tool.pixi.feature.gsplat-v0.pypi-dependencies]
-# gsplat = { git = "https://github.com/yzslab/gsplat.git" }
-
-[tool.pixi.feature.gsplat-v1.pypi-dependencies]
-gsplat = { git = "https://github.com/nerfstudio-project/gsplat.git", tag = "v1.5.3" }
-
+# ---------------------------------------------------------------------------
+# CUDA 光栅器 / 体素化器（提供 GaussianRasterizer / GaussianVoxelizer）
+# C++ 重写交付版时需要自研 Beer-Lambert 光栅化 + 体素化内核替换本依赖
+# ---------------------------------------------------------------------------
 [tool.pixi.feature.r2-gaussian.pypi-dependencies]
 xray_gaussian_rasterization_voxelization.git = "https://github.com/Ruyi-Zha/r2_gaussian.git"
 xray_gaussian_rasterization_voxelization.subdirectory = "r2_gaussian/submodules/xray-gaussian-rasterization-voxelization"
 
 [tool.pixi.environments]
-default = [
-    "vanilla-gs-rasterization",
-    "default",
-    "gsplat-v1",
-    "r2-gaussian",
-]
+default = ["default", "r2-gaussian"]

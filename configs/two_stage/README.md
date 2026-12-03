@@ -1,5 +1,10 @@
 # two_stage — 两阶段重建与消融实验配置归档
 
+> **⚠️ legacy 归档，不参与当前训练流程。**
+> 这些 yaml 使用已删除的旧框架格式（`class_path` / `init_args` / Lightning），
+> 仅作为消融实验参数的历史记录保留。当前可运行的配置见
+> [`configs/xray_gs/`](../xray_gs/)，其字段含义与新格式对应关系见根 `README.md`。
+
 本目录归档 ASOCA 40 例（20 LCA + 20 RCA）两阶段 X 射线冠脉重建实验的全部配置。
 实验流程：
 

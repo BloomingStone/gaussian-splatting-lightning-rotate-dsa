@@ -34,7 +34,6 @@ deform:
 loss:
   w_gray: 1.0
   w_ssim: 1.0
-  fused_ssim: true
   w_d_density: 0.0
   w_flow_gate: 0.0          # 乘法 flow 关闭 gate
   w_flow_spatial_smooth: 0.0

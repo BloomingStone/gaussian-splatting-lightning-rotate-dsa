@@ -33,7 +33,6 @@ deform:
 loss:
   w_gray: 1.0
   w_ssim: 1.0
-  fused_ssim: true
   w_depth_conc: 0.212
   w_depth_scale: 1.851
   depth_scale_tau: 1.054

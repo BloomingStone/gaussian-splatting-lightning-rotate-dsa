@@ -139,7 +139,6 @@ class LossConfig:
     # --- 图像重建 ---
     w_gray: float = 1.0
     w_ssim: float = 1.0
-    fused_ssim: bool = True
     rgb_diff_loss: str = "l1"
     """L1 或 L2。"""
 
@@ -236,7 +235,6 @@ class TrainConfig:
 
     # 训练流程
     max_steps: int = 20_000
-    precision: str = "16-mixed"
     seed: int = 42
     log_every: int = 500
     val_every: int = 5_000

@@ -64,7 +64,6 @@ def test_unknown_sub_field_rejected():
 def test_defaults():
     cfg = from_dict({})
     assert cfg.max_steps == 20_000
-    assert cfg.precision == "16-mixed"
     assert cfg.seed == 42
     assert cfg.deform.enable_flow is False
     assert cfg.deform.flow_init_bias == 4.0
