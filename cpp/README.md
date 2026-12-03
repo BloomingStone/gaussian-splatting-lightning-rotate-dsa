@@ -11,7 +11,7 @@ Python 侧 `xray_gs` 的 C++ 实现。
 |---|---|---|---|
 | 0 | 导出包（`model.json` + `tensors.bin` + golden） | ✅ | `python -m xray_gs export-model --verify`，4 输出 diff = 0.0 |
 | 1 | 读包 + 相机数学 | ✅ | `./build/verify_package <dir>` → PASS |
-| 2 | 形变场（hashgrid + 编码 + skip-MLP + 四元数） | ⬜ | 对齐 `golden/deform.npz` |
+| 2 | 形变场（hashgrid + 编码 + skip-MLP + 四元数） | ✅ | `./build/verify_deform` → relL2 ≤ 7e-4 |
 | 3 | 体素化 CUDA 核 | ⬜ | 对齐 `golden/volume_*.npy` |
 | 4 | 光栅化 CUDA 核 | ⬜ | 对齐 `golden/render.npz` |
 | 5 | 训练（反向 + Adam + densify） | ⬜ | — |
@@ -22,8 +22,9 @@ Python 侧 `xray_gs` 的 C++ 实现。
 
 ```bash
 cd cpp
-make                                   # Step 1
-./build/verify_package /tmp/cpp_export # 自检
+bash scripts/build_tcnn.sh             # 首次：编译 tcnn 静态库（~5 min）
+make && make deform                    # Step 1 + Step 2
+make run && make run-deform            # 自检
 ```
 
 需要 CUDA 的目标用 `CMakeLists.txt`：
@@ -32,6 +33,26 @@ make                                   # Step 1
 cmake -S . -B build -DWITH_TORCH=ON \
   -DCMAKE_PREFIX_PATH=/path/to/.pixi/envs/default/share/cmake/Torch
 ```
+
+## tcnn 集成的三个坑（实测）
+
+| 坑 | 现象 | 解法 |
+|---|---|---|
+| **network 默认 fp16 参数** | `create_network` 无 precision 参数，直接传 float 数据 → 全部输出 NaN | host 侧先 `__float2half` 再上传（`param_precision()` 判断） |
+| **输出维度也对齐到 16** | `n_output_dims()` 报 16（实际 3）→ 缓冲/步长算错 | 用 json 里声明的真实宽度，`extract_cols_kernel` 抽取 |
+| **输入维度对齐** | 65 → 78（`ceil(in/16)*16-2`） | 无需处理（tcnn 内部 pad），但解释 params 长度时要知道 |
+
+## Step 2 验证结果
+
+```
+d_xyz      max|diff|=1.562e-02  mean|diff|=5.926e-04  relL2=4.963e-04  OK
+d_scaling  max|diff|=1.595e-03  mean|diff|=2.059e-04  relL2=7.047e-04  OK
+d_rotation max|diff|=5.387e-04  mean|diff|=2.611e-05  relL2=8.649e-05  OK
+d_density  max|diff|=0.000e+00  mean|diff|=0.000e+00  relL2=0.000e+00  OK
+[PASS]
+```
+
+差异来自 tcnn C++ 侧 fp16 参数（Python 训练时是 fp32），相对 L2 < 0.1%。
 
 ## 依赖决策（体积实测）
 
