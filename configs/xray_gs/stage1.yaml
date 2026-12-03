@@ -1,0 +1,39 @@
+# stage1：静态 3D 冠脉重建（motion-only，无 flow）
+# 对应旧 configs/two_stage/stage1_full.yaml 的最优配置（平滑形变场 + 深度正则）
+out_dir: outputs/xray_gs/example_grids_stage1
+max_steps: 20000
+init_from: null
+freeze: []
+seed: 42
+log_every: 500
+val_every: 5000
+val_batches: 10
+save_iterations: [20000]
+
+data:
+  data_dir: data/example_grids
+  start_frame: 40
+  end_frame: null
+  val_start_frame: 0
+  val_end_frame: 40
+  use_grid_val: true
+  grid_phase_stride: 20
+  num_points: 10000
+
+deform:
+  enable_flow: false
+  x_multires: 13
+  log2_hashmap_size: 19
+  max_resolution: 128
+  max_rotation: 0.3
+  phase_periodic: true
+  phase_multires: 4
+  d_scaling_min: -0.5
+
+loss:
+  w_gray: 1.0
+  w_ssim: 1.0
+  fused_ssim: true
+  w_depth_conc: 0.212
+  w_depth_scale: 1.851
+  depth_scale_tau: 1.054
