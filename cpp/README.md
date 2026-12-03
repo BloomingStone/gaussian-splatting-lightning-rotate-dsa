@@ -1,0 +1,123 @@
+# xray_gs C++ 移植
+
+Python 侧 `xray_gs` 的 C++ 实现。实现契约见 [`../docs/cpp_spec.md`](../docs/cpp_spec.md)。
+
+## 当前进度
+
+| 步骤 | 内容 | 状态 | 验证 |
+|---|---|---|---|
+| 0 | 导出包（`model.json` + `tensors.bin` + golden） | ✅ | `python -m xray_gs export-model --verify`，4 输出 diff = 0.0 |
+| 1 | 读包 + 相机数学 | ✅ | `./build/verify_package <dir>` → PASS |
+| 2 | 形变场（hashgrid + 编码 + skip-MLP + 四元数） | ⬜ | 对齐 `golden/deform.npz` |
+| 3 | 体素化 CUDA 核 | ⬜ | 对齐 `golden/volume_*.npy` |
+| 4 | 光栅化 CUDA 核 | ⬜ | 对齐 `golden/render.npz` |
+| 5 | 训练（反向 + Adam + densify） | ⬜ | — |
+
+## 构建
+
+本机没有 cmake，用 Makefile（g++ 12.3 / nvcc 12.4）：
+
+```bash
+cd cpp
+make                                   # Step 1
+./build/verify_package /tmp/cpp_export # 自检
+```
+
+需要 CUDA 的目标用 `CMakeLists.txt`：
+
+```bash
+cmake -S . -B build -DWITH_TORCH=ON \
+  -DCMAKE_PREFIX_PATH=/path/to/.pixi/envs/default/share/cmake/Torch
+```
+
+## 依赖决策（体积实测）
+
+| 库 | 体积 | 说明 |
+|---|---|---|
+| `libtorch_cuda.so` | **1.4 GB** | 全部 ATen 算子 × 8 个 GPU 架构（sm_50…sm_90） |
+| `libtorch_cpu.so` | 208 MB | |
+| cuDNN 全家桶 | **~1.0 GB** | 本项目**完全不用**（无卷积） |
+| **libtorch 方案合计** | **~3 GB** | `--gc-sections` 对单体 `.so` 无效 |
+
+裁剪只能靠**自编译 libtorch**：
+`TORCH_CUDA_ARCH_LIST=7.5`（cubin 减 ~7/8）+ `USE_CUDNN=OFF`（省 1GB）
+→ 估算 **600–900 MB**，代价是 2–6 小时编译且易失败。
+
+### tcnn 的 C++ 复用成本
+
+Python 包只提供 **RTC 头文件**（`tinycudann/rtc/include`，无预编译库），
+所以 C++ 要么：
+
+- 自己编译 tiny-cuda-nn 静态库（需 CUTLASS submodule，30–60 min），或
+- 自己实现 hashgrid + MLP。
+
+**本工程选择自研**：算法规格已从 tcnn 源码（rev `68d4f0f`，与 Python 包同版本）
+提取完毕，见下节。好处是无外部依赖、体积小、且与"去 libtorch"路线一致。
+
+### 关键认知
+
+> 光栅化 / 体素化的**反向传播必须手写 CUDA**，这与是否使用 libtorch 无关。
+> 既然最难的 90% 无论如何都要写，"顺带"手写 hashgrid/MLP 的反向增量约 400 行。
+
+因此本工程**默认不依赖 libtorch**（Step 1 已是纯 CPU C++ 可编译）；后续若发现
+手写 autodiff 成本过高，再按需引入。
+
+## tcnn HashGrid 的精确规格（摘自 `include/tiny-cuda-nn/common_device.h`）
+
+```cpp
+// 1) 每层分辨率（grid_scale）：-1 表示 base_resolution 是顶点数而非格子数
+scale_L = exp2f(level * log2_per_level_scale) * base_resolution - 1.0f;
+resolution_L = (uint32_t)ceilf(scale_L) + 1;
+
+// 2) 索引：低分辨率层用 dense 索引，高分辨率层才用 hash
+stride = 1; index = 0;
+for (dim : 3) { index += pos_grid[dim] * stride; stride *= resolution_L; }
+// 注意 stride 还受 MAX_BASES[3] = 0x659 = 1625 限制（防止溢出）
+if (grid_type == Hash && hashmap_size < stride)
+    index = grid_hash(pos_grid);
+return index % hashmap_size;
+```
+
+`hashmap_size = 2^log2_hashmap_size = 524288`（本项目）。因此：
+
+- 低层（resolution ≤ 约 80）→ `resolution³ < 524288`，走 **dense 索引**
+- 高层（resolution = 128，`128³ = 2.09M > 524288`）→ 走 **hash**
+
+这个"混合"行为必须复刻，否则低层查表会错位。
+
+插值为 `Smoothstep`（`6t⁵-15t⁴+10t³`），不是线性。
+
+## 文件结构
+
+```
+cpp/
+├── Makefile                 # 本机构建（无 cmake）
+├── CMakeLists.txt           # 需要 libtorch / CUDA 时用
+├── include/xray_gs/
+│   ├── model.h              # 模型包读取
+│   └── camera.h             # 相机约定
+├── src/
+│   ├── model.cpp
+│   ├── camera.cpp
+│   └── verify_package.cpp   # Step 1 自检
+└── third_party/nlohmann/json.hpp
+```
+
+## Step 1 自检结果
+
+```
+format        : xray-gs-model/1
+gaussians     : 17624
+volume size   : [512,512,224]
+aabb          : min=[253,119,49] max=[411,331,198]
+deform        : flow=0 mult=0 scene=[-150.0,150.0] max_rot=0.300
+  embed_fn    : HashGrid 3 -> 52  params=10729536
+cameras       : 180 个
+  transpose(w2c) vs world_to_camera : max|diff| = 0.000e+00  OK
+  -R^T*T         vs camera_center   : max|diff| = 3.042e-03 (rel 4.00e-06)  OK
+
+[PASS]
+```
+
+`camera_center` 的 3e-3 mm 差异来自 Python 侧用 **fp32** 求逆、C++ 用 fp64 重算，
+相对误差 4e-6（体素间距 0.39 mm），可忽略。
