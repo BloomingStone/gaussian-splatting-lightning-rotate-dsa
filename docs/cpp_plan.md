@@ -35,6 +35,32 @@
 | **fact-gs**<br>`gs_ct_rasterizer` | `fact-gs/fact_gs/submodules/gs_ct_rasterizer` | 2684 行 | ✅ **MIT**（PaPieta） | 已 clone + 已编译 |
 | **fact-gs**<br>`gs_voxelizer` | `fact-gs/fact_gs/submodules/gs_voxelizer` | 2407 行 | ✅ **MIT**（PaPieta） | 已 clone + 已编译 |
 
+### 1.0 关键结论零：tiny-cuda-nn 静态库可直接用（BSD-3，49.6 MB）
+
+**实测完成**（不是推测）：
+
+| 项 | 结果 |
+|---|---|
+| 许可证 | **BSD-3-Clause**（NVIDIA）→ 可商用、可分发 |
+| 编译 | `cmake -DTCNN_BUILD_BENCHMARK=OFF -DTCNN_BUILD_EXAMPLES=OFF -DTCNN_CUDA_ARCHITECTURES="75;86"` |
+| 产物 | `libtiny-cuda-nn.a` **49.6 MB**（sm_75+sm_86 双架构；单架构 28 MB） |
+| 耗时 | submodule 19 s + 编译 4.6 min |
+| 对照 | `libtorch_cuda.so` **1.4 GB** → 体积降到 **1/28** |
+| 功能验证 | 用导出的 `model.json` + `tensors.bin` 创建 `HashGrid` 编码：`n_params=10729536` **精确匹配**，前向与 Python 训练结果 `max|diff|=4.2e-4`、`mean=5.4e-6` |
+| 差异来源 | 编译时 `TCNN_BUILD_USE_FAST_MATH=ON`（`exp2f` 精度），远优于「指标接近」要求 |
+
+验证工具：`cpp/tools/verify_hashgrid.cpp`。
+
+**构建要点（踩过的坑）**：
+- 命名空间是 `tcnn::cpp::`（不是 `tcnn::`）
+- 必须 `TCNN_BUILD_WITH_RTC=ON`（默认），否则 `CudaRtcKernel::set` 缺符号
+- 必须链接 `libfmt.a`、`libtiny-cuda-nn-resources.a`、`-lcuda -lnvrtc`
+- json 头要用 tcnn 自带的 `dependencies/json/json.hpp`（ABI 必须一致）
+- 架构变量是 `TCNN_CUDA_ARCHITECTURES`（不是 `CMAKE_CUDA_ARCHITECTURES`），且它会**自动探测 GPU** 并覆盖
+- 用 `--filter=blob:none` 克隆后要 `git sparse-checkout set include src dependencies`，否则缺 `json/pcg32`
+
+**因此最终包体积预估**：tcnn 49.6 MB + fact-gs kernel ~10 MB + 自有代码/二进制 ≈ **70–90 MB**（不含 CUDA runtime 与驱动）。
+
 ### 1.1 关键结论一：kernel 层零 torch 依赖
 
 ```
@@ -169,7 +195,8 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_90,code=compute_
 | OpenMP | CPU 侧的 densify/prune 循环 | 系统自带 | — | 可选 |
 | ~~cuDNN~~ | 无卷积，不需要 | 省 1 GB | — | **不要** |
 | ~~cuBLAS~~ | 自研 kernel 不用 | 省 ~200 MB | — | **不要** |
-| ~~libtorch~~ | 见下 | 省 1.6 GB | BSD | 默认不用 |
+| ~~libtorch~~ | 不用 | 省 1.6 GB | BSD | **已确认不需要** |
+| **tiny-cuda-nn** | hashgrid + MLP（前向+反向） | **49.6 MB** | **BSD-3** | ✅ 已实测可用 |
 
 **关于 libtorch**：如果手写 hashgrid/MLP 的反向觉得吃力，可以先引 libtorch
 跑通，但这样包体会到 3 GB。本工程选择自研，故不需要。
@@ -220,5 +247,6 @@ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_90,code=compute_
 
 建议顺序：**Step 2（形变场）→ Step 3（光栅化前向）**。
 
-理由：这两步都是纯前向、都有 golden 可比对，先把"能算出正确图像"打通，
-再补反向和数据流。Step 2 不依赖 CUDA kernel 移植，风险最低。
+Step 2 现在的工作量已大幅缩小：**不用自己写 hashgrid / MLP**，直接用 tiny-cuda-nn
+静态库（`tcnn::cpp::create_encoding` / `create_network` + `forward/backward`），
+只需拼装形变场、写四元数部分、以及训练循环。
