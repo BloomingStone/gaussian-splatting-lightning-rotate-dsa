@@ -1,7 +1,29 @@
 # C++ 版本完整计划与问题清单
 
-> 本文档answer三个问题：**已有代码能复用多少**、**GPU 架构适配怎么做**、**还有哪些坑**。
 > 实现契约见 [`cpp_spec.md`](cpp_spec.md)，工程进度见 [`../cpp/README.md`](../cpp/README.md)。
+
+## 0. 已确认的决策（2026-12-03）
+
+| 项 | 决定 |
+|---|---|
+| 光栅器/体素化后端 | **fact-gs**（`gs_ct_rasterizer` + `gs_voxelizer`，MIT）—— 规避 r2_gaussian 的非商用许可，且速度更快 |
+| 目标 GPU | **2080Ti (sm_75) + 3090 (sm_86)** |
+| 精度要求 | 指标接近即可，不要求逐位一致 |
+| 依赖策略 | 不引入 libtorch / tcnn，全部自研 |
+
+### 0.1 等价性验证（fact-gs vs 训练时使用的 r2_gaussian）
+
+用同一个训练好的模型（17624 高斯）+ 同一组相机矩阵，分别用两个后端渲染：
+
+| 相机 | max\|diff\| | PSNR | mean (r2 / fact) | max (r2 / fact) |
+|---|---|---|---|---|
+| cam0 | 4.17e-03 | **66.52 dB** | 0.5006 / 0.5010 | 0.8471 / 0.8471 |
+| cam1 | 4.49e-03 | **66.65 dB** | 0.5085 / 0.5089 | 0.8485 / 0.8489 |
+| cam2 | 5.78e-03 | **66.61 dB** | 0.5154 / 0.5158 | 0.8600 / 0.8602 |
+
+差异仅来自浮点累加顺序（tile 遍历 / 原子加），**视觉上完全不可见**。
+→ 结论：**可以无缝替换**，golden 对齐标准定为 `PSNR > 60 dB`（而非逐位一致）。
+→ 两边的相机矩阵约定也一致：`world_view_transform` / `world_to_camera` **都是转置存储**。
 
 ---
 
@@ -106,28 +128,29 @@ nvcc 通过 `-gencode` 控制生成什么：
 
 ### 3.3 方案选择
 
-| 方案 | 体积 | 2080Ti | 3090/4090 | A100/H100 | 首次启动 |
+**已定：目标 GPU 为 2080Ti (sm_75) + 3090 (sm_86)，采用方案 C+。**
+
+| 方案 | 体积 | 2080Ti | 3090 | 4090/A100 | 首次启动 |
 |---|---|---|---|---|---|
 | A. 只编 `sm_75` | 最小 | ✅ | ❌ | ❌ | 快 |
 | B. 只编 PTX `compute_75` | 更小 | ✅ | ✅(JIT) | ✅(JIT) | +2–5 s |
-| C. 编 `sm_75;sm_86;sm_89` | 中 | ✅ | ✅ | ❌ | 快 |
-| D. C + `compute_90` 兜底 | 大 | ✅ | ✅ | ✅(JIT) | 快 + 兜底 |
-
-**推荐 D**（默认），或 **C**（如果确定只在内网 2080Ti/3090 用）。
+| **C. `sm_75;sm_86`** | 中 | ✅ | ✅ | ❌ | 快 |
+| **C+（采用）** | 中 | ✅ | ✅ | ✅(JIT) | 快 + 兜底 |
 
 CMake 写法：
 
 ```cmake
-set(CMAKE_CUDA_ARCHITECTURES "75;86;89")   # CMake ≥3.18
-# 等价于 nvcc:
-#   -gencode arch=compute_75,code=sm_75
-#   -gencode arch=compute_86,code=sm_86
-#   -gencode arch=compute_89,code=sm_89
-#   -gencode arch=compute_90,code=compute_90    # PTX 兜底
+set(CMAKE_CUDA_ARCHITECTURES "75;86")     # 自动生成对应 SASS
+# 可选：旧卡之外的 PTX 兜底
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -gencode arch=compute_90,code=compute_90")
 ```
 
-> 需要**用户确认目标机器**：如果只有 2080Ti，方案 A 体积最小、编译最快；
-> 若可能给别人用，用 D。
+等价 nvcc 参数：
+```
+-gencode arch=compute_75,code=sm_75
+-gencode arch=compute_86,code=sm_86
+-gencode arch=compute_90,code=compute_90   # 可选 PTX 兜底
+```
 
 ### 3.4 另一个编译细节：`GLM_FORCE_CUDA`
 
@@ -176,23 +199,20 @@ set(CMAKE_CUDA_ARCHITECTURES "75;86;89")   # CMake ≥3.18
 
 | # | 风险 | 影响 | 应对 |
 |---|---|---|---|
-| **R1** | **r2_gaussian 是 Inria 非商用许可**，直接打包进 exe 有法律风险 | 高 | 改用 `fact-gs` 的 MIT 实现（已确认 API 等价） |
-| **R2** | MIT 版本与训练时用的 r2_gaussian 在**数值细节**上可能有差异（插值/边界裁剪/积分步长） | 中 | Step 3/4 用 golden 严格比对；若不一致，逐行 diff 两个实现 |
+| **R1** | r2_gaussian 是 Inria 非商用许可 | 高 | ✅ **已解决**：改用 fact-gs 的 MIT 实现（实测 PSNR 66.5 dB 等价） |
+| **R2** | MIT 版本与训练时的 r2_gaussian 在数值细节上可能有差异 | 中 | ✅ **已验证**：渲染 66.5 dB；体素化在 Step 4 用 fact-gs 重生成 golden |
 | **R3** | 纹理/`auxiliary.h` 里可能有隐式依赖当前 CUDA 版本的 API | 低 | 用 nvcc 12.4 直接编，报错逐个修 |
 | **R4** | 手写 autodiff 的数值稳定性（尤其四元数归一化、`sinc` 在 0 附近） | 中 | 梯度用有限差分对标；golden 回归测试 |
-| **R5** | densify 需要 kNN（每点到最近邻距离） | 低 | `fact-gs/submodules/simple_knn` 或自己写（~80 行，n≤20k 时暴力可接受） |
-| **R6** | 训练中的随机性（初始化、densify 采样）与 Python 不同 → 曲线不能逐点对比 | 低 | 只对比统计量（最终指标、loss 量级），不比逐步 |
-| **R7** | `model.json` 目前只覆盖 stage1/stage2；joint 训练（`init_from=null`）需额外导初始点云 | 低 | 已有 `random_point_cloud`（AABB 均匀采样），C++ 照抄即可 |
+| **R5** | densify 需要 kNN（每点到最近邻距离） | 低 | `fact-gs/submodules/simple_knn` 或自己写（~80 行） |
+| **R6** | 训练中的随机性（初始化、densify 采样）与 Python 不同 → 曲线不能逐点对比 | 低 | 只对比统计量（最终指标、loss 量级） |
+| **R7** | `model.json` 目前只覆盖 stage1/stage2；joint 训练需额外导初始点云 | 低 | 已有 `random_point_cloud`（AABB 均匀采样），C++ 照抄即可 |
+| **R8** | fact-gs 的体素化坐标系是 `zyx` 内部反转，且后续还要过 affine 置换/翻转 | 中 | Step 4 时用 fact-gs 直接生成 volume golden，并对齐 `renderer.py::voxelize` 的 perm/sign 逻辑 |
 
-### 待用户确认
+### 已确认
 
-1. **交付性质**：内部科研 / 对外商用？
-   - 商用 → 必须走 MIT 路线（R1），且要避开 Inria 代码
-   - 内部科研 → 可继续用 r2_gaussian，但建议仍换 MIT 版本省事
-2. **目标 GPU**：只有 2080Ti？还是也要 3090/4090？（决定 §3.3 方案）
-3. **是否要求与 Python 训练结果逐位一致**？
-   - 是 → Step 5/6 需要额外对齐随机种子与 densify 触发时机
-   - 否（只要指标接近）→ 常规对齐即可
+1. ~~交付性质~~ → **已定：使用 MIT 的 fact-gs 后端**
+2. ~~目标 GPU~~ → **已定：sm_75 + sm_86**
+3. ~~是否逐位一致~~ → **已定：指标接近即可**（渲染对齐标准 PSNR > 60 dB）
 
 ---
 
