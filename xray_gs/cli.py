@@ -70,6 +70,16 @@ def main(argv=None) -> None:
     p_view.add_argument("--host", default="0.0.0.0")
     p_view.add_argument("--port", type=int, default=8080)
 
+    p_em = sub.add_parser("export-model",
+                          help="导出 C++ 推理包（model.json + tensors.bin + golden）")
+    p_em.add_argument("--config", required=True)
+    p_em.add_argument("--ckpt", required=True)
+    p_em.add_argument("--out-dir", default=None)
+    p_em.add_argument("--time", type=float, default=0.5)
+    p_em.add_argument("--phase", type=float, default=0.0)
+    p_em.add_argument("--no-golden", action="store_true", help="不写 golden 对齐数据")
+    p_em.add_argument("--verify", action="store_true", help="导出后自检（模拟 C++ 加载路径）")
+
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
 
@@ -129,6 +139,19 @@ def main(argv=None) -> None:
         cfg.init_from = args.ckpt
         trainer = Trainer(cfg)
         XRayViewer(trainer, ViewerConfig(host=args.host, port=args.port)).start()
+
+    elif args.cmd == "export-model":
+        from .export_model import export_model, verify_export
+        from .trainer import Trainer
+
+        cfg.init_from = args.ckpt
+        trainer = Trainer(cfg)
+        out_dir = args.out_dir or f"{cfg.out_dir}/cpp"
+        paths = export_model(trainer, out_dir, with_golden=not args.no_golden,
+                             time_s=args.time, phase=args.phase)
+        print(json.dumps(paths, indent=2, ensure_ascii=False), flush=True)
+        if args.verify:
+            verify_export(out_dir)
 
 
 if __name__ == "__main__":

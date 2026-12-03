@@ -269,13 +269,31 @@ GT 骨架：18 端点 / 32 分叉 / 66 分支，平均分支长 15.28 mm。
 
 ## 9. 交付 / C++ 重写要点
 
-需要替换的只有两个 CUDA 算子（当前来自 `xray_gaussian_rasterization_voxelization`）：
+见 **[`docs/cpp_spec.md`](docs/cpp_spec.md)** —— 完整的 C++ 实现契约，包含：
 
-1. **X 射线光栅化**：3D 高斯投影到探测器平面 → 沿视线积分密度 → 返回 `log(I0/I)`；
+- 模型导出包格式（`model.json` + `tensors.bin`）、张量清单与 offset 索引方式
+- 形变场前向的逐步伪代码（hashgrid 归一化 / 时间与相位编码 / skip-MLP / 四元数）
+- 相机矩阵约定（`world_to_camera` 是转置存储）
+- 渲染的 Beer-Lambert 公式与 clamp 上下限
+- 体素化的 affine 轴置换 + 翻转对齐
+- 4 级验证清单与建议实现顺序
+
+```bash
+# 导出给 C++ 的包（含 golden 对齐数据），并自检契约自洽
+python -m xray_gs export-model --config configs/xray_gs/stage1.yaml \
+    --ckpt <ckpt> --out-dir export/cpp_stage1 --verify
+```
+
+**关键结论**：tiny-cudann 的参数**不需要理解内部布局** —— 用导出的 `config` 新建同配置
+网络后整块拷贝 `params`，输出与原网络逐位一致（已验证 FullyFusedMLP / CutlassMLP /
+HashGrid 三种）。所以 C++ 侧只需 `tcnn::create_network(cfg) + set_params(ptr)`。
+
+真正必须自研的只有两个 CUDA 算子：
+
+1. **X 射线光栅化**：3D 高斯投影到探测器平面 → 沿视线积分密度 → 返回 `log(I0/I)`，
    Python 侧再 `I = exp(-clamp(∫ρdz, 1e-3, 14))`。
 2. **体素化**：3D 高斯直接写入体素网格（导出 `density_volume` 用）。
 
-其余部分（相机几何、hashgrid+MLP 形变场、密度控制、损失、指标）都是纯数学/张量运算，
-可用小矩阵库（如 GLM/Eigen）+ tinycudann 的 C++ 接口复刻。
-`core/renderer.py` 里有一段仿射置换/翻转对齐逻辑，用于把光栅器输出对齐到 NIfTI 的
+其余（相机几何、hashgrid+MLP 形变场、密度控制、损失、指标）都是纯数学/张量运算。
+`core/renderer.py` 里那段仿射置换/翻转逻辑用于把体素化结果对齐到 NIfTI 的
 `centering_affine`，重写时需一并移植。
