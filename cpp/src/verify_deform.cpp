@@ -52,10 +52,10 @@ int main(int argc, char** argv) {
     bf.read(reinterpret_cast<char*>(bin.data()), nbytes);
 
     // --- 形变场 ---
-    Deform deform(pkg.json(), bin, 0);
+    Deform deform(pkg.json_text(), bin, 0);
     std::printf("形变场参数总数: %d\n", deform.n_params_total());
 
-    auto h_xyz = load_bin(g + "/deform_xyz.bin", (size_t)n * 3);
+    auto h_xyz = load_bin(g + "/raw/xyz.bin", (size_t)n * 3);
     GpuBuffer d_xyz((size_t)n * 3);
     d_xyz.upload(h_xyz.data(), (size_t)n * 3);
 
@@ -76,7 +76,7 @@ int main(int argc, char** argv) {
         const size_t cnt = (size_t)n * c.ch;
         std::vector<float> got(cnt);
         c.got->download(got.data(), cnt);
-        auto ref = load_bin(std::string(g) + "/deform_" + c.name + ".bin", cnt);
+        auto ref = load_bin(std::string(g) + "/raw/" + c.name + ".bin", cnt);
 
         double max_abs = 0.0, sum_abs = 0.0, num = 0.0, den = 0.0;
         size_t n_nan = 0;

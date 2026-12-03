@@ -16,9 +16,8 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
-
-#include <json/json.hpp>
 
 #include "xray_gs/gpu.h"
 
@@ -35,8 +34,13 @@ struct Deforms {
 
 class Deform {
 public:
-    /// 从导出包构造：`model_json` 为 model.json 内容，`tensors_bin` 为 tensors.bin 全量。
-    Deform(const nlohmann::json& model_json, const std::vector<float>& tensors_bin,
+    /// 从导出包构造：`model_json` 为 model.json 的**原始文本**，`tensors_bin`
+    /// 为 tensors.bin 全量。
+    ///
+    /// 注意：这里刻意用 std::string 而非 nlohmann::json —— tcnn 自带的 json 是
+    /// v3.10，本工程用的是 v3.11.3，两者的 ABI inline namespace 不同，
+    /// 让 json 类型出现在公开头里会直接导致链接期符号不匹配。
+    Deform(const std::string& model_json, const std::vector<float>& tensors_bin,
            int device = 0);
     ~Deform();
 
@@ -46,11 +50,14 @@ public:
     /// 前向。`d_xyz` 为 device 上的 (n,3) 世界坐标（不会被修改）。
     Deforms forward(const float* d_xyz, int n, float t, float phase);
 
-    int n_params_total() const;
-
 private:
+    /// 实际计算；要求 n 是 tcnn 的 batch 粒度（256）整数倍。
+    Deforms forward_impl(const float* d_xyz, int n, float t, float phase);
     struct Impl;
     std::unique_ptr<Impl> impl_;
+
+public:
+    int n_params_total() const;
 };
 
 }  // namespace xgs

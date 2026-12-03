@@ -290,6 +290,22 @@ def export_model(trainer, out_dir: str, with_golden: bool = True,
     return paths
 
 
+def _dump_raw(gdir: Path, arrays: dict[str, np.ndarray]) -> dict[str, str]:
+    """把 golden 数组额外落成裸 float32 bin，方便 C++ 直接读（免去 npz 解析）。
+
+    写入 ``gdir/raw/<key>.bin`` + ``gdir/raw/shapes.json``（记录各数组形状）。
+    """
+    rdir = gdir / "raw"
+    rdir.mkdir(parents=True, exist_ok=True)
+    shapes: dict[str, list[int]] = {}
+    for k, v in arrays.items():
+        a = np.ascontiguousarray(v, dtype=np.float32)
+        a.tofile(rdir / f"{k}.bin")
+        shapes[k] = list(a.shape)
+    (rdir / "shapes.json").write_text(json.dumps(shapes, indent=1), encoding="utf-8")
+    return {"golden_raw_dir": str(rdir)}
+
+
 @torch.no_grad()
 def _write_golden(trainer, gdir: Path, time_s: float, phase: float,
                   n_render_cams: int) -> dict[str, str]:
@@ -315,6 +331,14 @@ def _write_golden(trainer, gdir: Path, time_s: float, phase: float,
         d_rotation=d.d_rotation.cpu().numpy(), d_density=d.d_density.cpu().numpy())
     paths["golden_deform"] = str(p)
 
+    raw: dict[str, np.ndarray] = {
+        "xyz": xyz.cpu().numpy(),
+        "d_xyz": d.d_xyz.cpu().numpy(),
+        "d_scaling": d.d_scaling.cpu().numpy(),
+        "d_rotation": d.d_rotation.cpu().numpy(),
+        "d_density": d.d_density.cpu().numpy(),
+    }
+
     # --- 2. 渲染 ---
     cams = build_cameras(trainer.meta)
     ids = list(range(min(n_render_cams, len(cams))))
@@ -332,14 +356,18 @@ def _write_golden(trainer, gdir: Path, time_s: float, phase: float,
     p = gdir / "render.npz"
     np.savez_compressed(p, **renders)
     paths["golden_render"] = str(p)
+    raw.update(renders)
 
     # --- 3. density volume ---
     vol = trainer.extract_volume(time_s, phase)
     p = gdir / f"volume_t{time_s:.3f}_p{phase:.3f}.npy"
     np.save(p, vol.astype(np.float32))
     paths["golden_volume"] = str(p)
+    raw["volume"] = vol
 
-    print(f"[export] golden -> {gdir}", flush=True)
+    paths.update(_dump_raw(gdir, raw))
+
+    print(f"[export] golden -> {gdir}  (raw: {len(raw)} 个数组)", flush=True)
     return paths
 
 

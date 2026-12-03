@@ -12,8 +12,8 @@ Python 侧 `xray_gs` 的 C++ 实现。
 | 0 | 导出包（`model.json` + `tensors.bin` + golden） | ✅ | `python -m xray_gs export-model --verify`，4 输出 diff = 0.0 |
 | 1 | 读包 + 相机数学 | ✅ | `./build/verify_package <dir>` → PASS |
 | 2 | 形变场（hashgrid + 编码 + skip-MLP + 四元数） | ✅ | `./build/verify_deform` → relL2 ≤ 7e-4 |
-| 3 | 体素化 CUDA 核 | ⬜ | 对齐 `golden/volume_*.npy` |
-| 4 | 光栅化 CUDA 核 | ⬜ | 对齐 `golden/render.npz` |
+| 3 | 光栅化 CUDA 核（project + sort + 累积） | ✅ | `./build/verify_render` → PSNR 66.4 dB |
+| 4 | 体素化 CUDA 核 | ⬜ | 对齐 `golden/volume_*.npy` |
 | 5 | 训练（反向 + Adam + densify） | ⬜ | — |
 
 ## 构建
@@ -23,9 +23,20 @@ Python 侧 `xray_gs` 的 C++ 实现。
 ```bash
 cd cpp
 bash scripts/build_tcnn.sh             # 首次：编译 tcnn 静态库（~5 min）
-make && make deform                    # Step 1 + Step 2
-make run && make run-deform            # 自检
+make && make deform && make render     # Step 1 + 2 + 3
+make run && make run-deform && make run-render
 ```
+
+导出包（含 golden）由 python 侧生成：
+
+```bash
+python -m xray_gs.cli export-model \
+  --config configs/xray_gs/stage1.yaml \
+  --ckpt /tmp/xray_gs_stage1_full/checkpoints/step=20000.ckpt \
+  --out-dir /tmp/cpp_export --verify
+```
+
+`golden/raw/*.bin` 是裸 float32，C++ 直接读，无需解析 npz。
 
 需要 CUDA 的目标用 `CMakeLists.txt`：
 
@@ -33,6 +44,36 @@ make run && make run-deform            # 自检
 cmake -S . -B build -DWITH_TORCH=ON \
   -DCMAKE_PREFIX_PATH=/path/to/.pixi/envs/default/share/cmake/Torch
 ```
+
+## `--expt-relaxed-constexpr` 必须开（最容易踩的坑）
+
+glm 的矩阵运算符大量是 `constexpr`。**不加 `--expt-relaxed-constexpr` 时，
+nvcc 在 device 端会静默算出错误结果**（不是报错、不是 NaN，就是错的数）：
+
+| 配置 | `cov3d[1][1]` | `cov3d[2][2]` | 渲染结果 |
+|---|---|---|---|
+| `-O2`（默认） | 3.42 | 3.42 | 全黑（log I ≡ 0） |
+| `-O0` | 3.42 | 3.42 | 全黑 |
+| `-O3 --expt-relaxed-constexpr` | 22.06 | 295.08 | PSNR 66.4 dB ✅ |
+| g++ 主机侧（同 glm） | 22.06 | 295.08 | — |
+
+矩阵元素会被"塌缩"成同一个值（看起来像 rank-1），导致 2D 协方差奇异、
+`det ≈ 0`、`mu = 0`，光栅化累积为 0。gs_ct_rasterizer 官方 `setup.py`
+本来就带这个 flag，自己用 nvcc 手工编译时极易漏掉。
+
+另外两个相关对齐点：
+
+- glm 版本要用 **1.0.3**（`setup.py` 里 `GLM_VERSION = "1.0.3"`），
+  fact-gs 的 `submodules/glm` 是 1.1.0，不要直接拿来用。
+- `--use_fast_math` 也照官方打开，保证与 python 后端逐位可比。
+
+## tcnn 集成注意
+
+- **批大小必须是 256 的整数倍**（`BATCH_SIZE_GRANULARITY`），
+  否则 `object.h:297 check failed`。`Deform::forward` 已自动零填充+截断。
+- **json ABI 不兼容**：tcnn 自带 nlohmann **3.10**（无 inline ABI namespace），
+  本工程用 **3.11.3**。故 `Deform` 的公开接口只接受 `std::string`（json 原文），
+  json 类型不出现在公开头里，避免链接期符号不匹配。
 
 ## tcnn 集成的三个坑（实测）
 

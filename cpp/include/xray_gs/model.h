@@ -32,6 +32,8 @@ public:
     static ModelPackage load(const std::string& dir);
 
     const nlohmann::json& json() const { return json_; }
+    /// model.json 的原始文本（给需要「无 json 依赖」接口的模块用）。
+    const std::string& json_text() const { return json_text_; }
     const TensorView& tensor(const std::string& name) const;
     bool has_tensor(const std::string& name) const {
         return views_.find(name) != views_.end();
@@ -41,6 +43,7 @@ public:
 
 private:
     nlohmann::json json_;
+    std::string json_text_;                              // model.json 原文
     std::vector<float> bin_;                             // tensors.bin 全量
     std::unordered_map<std::string, TensorView> views_;
 };

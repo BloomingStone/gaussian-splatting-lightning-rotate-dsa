@@ -2,8 +2,8 @@
 #
 #   make                 # Step 1: 读包 + 相机自检（纯 CPU）
 #   make deform          # Step 2: 形变场（需要 third_party/tcnn）
-#   make run             # 跑 Step 1
-#   make run-deform      # 跑 Step 2
+#   make render          # Step 3: 投影/光栅化前向
+#   make run / run-deform / run-render
 #   make clean
 #
 # 先准备 tcnn（约 5 分钟）：
@@ -15,19 +15,36 @@ CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra -Iinclude -Ithird_party
 BUILD    := build
 
 TCNN      := third_party/tcnn
+GLM       := third_party/glm
 ARCH      ?= sm_75
-NVCCFLAGS := -std=c++17 -O2 -Iinclude -Ithird_party -I$(TCNN)/include \
-             -I$(TCNN)/dependencies -arch=$(ARCH)
+# --expt-relaxed-constexpr 必开：glm 的矩阵运算大量依赖 constexpr；
+# 缺这个 flag 时 nvcc 在 device 端会**静默算出错误结果**（协方差全为 0）。
+# --use_fast_math 与 gs_ct_rasterizer 官方 setup.py 保持一致。
+NVCCFLAGS := -std=c++17 -O3 --use_fast_math --expt-relaxed-constexpr \
+             -Iinclude -Ithird_party -I$(GLM) \
+             -I$(TCNN)/include -I$(TCNN)/dependencies -arch=$(ARCH)
 TCNN_LIBS := $(TCNN)/lib/libtiny-cuda-nn.a $(TCNN)/lib/libtiny-cuda-nn-resources.a \
              $(TCNN)/lib/libfmt.a -lcudart -lcuda -lnvrtc
 
+# fact-gs 光栅器（MIT），逐文件编成 .o 再链接
+RASTER_SRC := third_party/gs_ct_rasterizer/optim_to_render.cu \
+              third_party/gs_ct_rasterizer/bin_and_sort_gaussians.cu \
+              third_party/gs_ct_rasterizer/rasterize.cu
+CU_SRC     := src/deform.cu src/raster.cu $(RASTER_SRC)
+CU_OBJ     := $(patsubst %.cu,$(BUILD)/%.o,$(CU_SRC))
+
 EXPORT_DIR ?= /tmp/cpp_export
 
-.PHONY: all run run-deform clean deform
+.PHONY: all run run-deform run-render clean deform render
 all: $(BUILD)/verify_package
 
 $(BUILD):
 	mkdir -p $(BUILD)
+
+# ---- 通用：.cu → .o ----
+$(BUILD)/%.o: %.cu
+	@mkdir -p $(dir $@)
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 # ---- Step 1：纯 CPU ----
 $(BUILD)/verify_package: src/model.cpp src/camera.cpp src/verify_package.cpp | $(BUILD)
@@ -38,11 +55,21 @@ run: $(BUILD)/verify_package
 
 # ---- Step 2：形变场（需要 tcnn 静态库）----
 deform: $(BUILD)/verify_deform
-$(BUILD)/verify_deform: src/verify_deform.cpp src/deform.cu src/model.cpp | $(BUILD)
+$(BUILD)/verify_deform: src/verify_deform.cpp src/model.cpp src/camera.cpp \
+                        $(BUILD)/src/deform.o | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lstdc++ -o $@
 
 run-deform: $(BUILD)/verify_deform
 	./$(BUILD)/verify_deform $(EXPORT_DIR)
+
+# ---- Step 3：投影 + 光栅化前向 ----
+render: $(BUILD)/verify_render
+$(BUILD)/verify_render: src/verify_render.cpp src/model.cpp src/camera.cpp \
+                        $(CU_OBJ) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lstdc++ -o $@
+
+run-render: $(BUILD)/verify_render
+	./$(BUILD)/verify_render $(EXPORT_DIR)
 
 clean:
 	rm -rf $(BUILD)

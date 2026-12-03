@@ -18,7 +18,8 @@ std::string read_text(const std::string& path) {
 
 ModelPackage ModelPackage::load(const std::string& dir) {
     ModelPackage pkg;
-    pkg.json_ = nlohmann::json::parse(read_text(dir + "/model.json"));
+    pkg.json_text_ = read_text(dir + "/model.json");
+    pkg.json_ = nlohmann::json::parse(pkg.json_text_);
 
     const std::string fmt = pkg.json_.value("format", "");
     if (fmt.rfind("xray-gs-model/", 0) != 0) {

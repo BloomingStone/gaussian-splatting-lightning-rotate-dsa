@@ -319,17 +319,17 @@ void Deform::Impl::run_warp(Warp& w, const float* d_in, int n, float* d_out) {
 }
 
 // ---------------------------------------------------------------- ctor
-Deform::Deform(const nlohmann::json& model_json, const std::vector<float>& tensors_bin,
+Deform::Deform(const std::string& model_json, const std::vector<float>& tensors_bin,
                int device)
     : impl_(std::make_unique<Impl>()) {
     Impl& I = *impl_;
-    I.j = model_json;
+    I.j = nlohmann::json::parse(model_json);
     I.bin = tensors_bin;
     I.dev = device;
     tcnn::cpp::set_cuda_device(device);
     XGS_CUDA_CHECK(cudaStreamCreate(&I.stream));
 
-    const auto& d = model_json.at("deform");
+    const auto& d = I.j.at("deform");
     I.scene_min = (float)d.at("scene_min").get<double>();
     I.scene_max = (float)d.at("scene_max").get<double>();
     I.max_rot = (float)d.at("max_rotation").get<double>();
@@ -341,7 +341,7 @@ Deform::Deform(const nlohmann::json& model_json, const std::vector<float>& tenso
         nf = e.at("n_frequencies").get<int>();
         ch = e.at("n_output_dims").get<int>();
         const std::string tn = e.at("freq_bands").get<std::string>();
-        const auto& m = model_json.at("tensors_bin").at("tensors").at(tn);
+        const auto& m = I.j.at("tensors_bin").at("tensors").at(tn);
         const size_t off = m.at("offset").get<size_t>() / sizeof(float);
         buf.reset((size_t)nf);
         XGS_CUDA_CHECK(cudaMemcpyAsync(buf.data(), I.bin.data() + off,
@@ -396,6 +396,36 @@ int Deform::n_params_total() const {
 
 // ---------------------------------------------------------------- forward
 Deforms Deform::forward(const float* d_xyz, int n, float t, float phase) {
+    Impl& I = *impl_;
+    // tcnn 要求 batch 是 BATCH_SIZE_GRANULARITY(256) 的整数倍；
+    // 尾部用零向量补齐，算完再截断到 n。
+    const int np = ((n + 255) / 256) * 256;
+    if (np == n) return forward_impl(d_xyz, n, t, phase);
+
+    GpuBuffer pad_in((size_t)np * 3);
+    XGS_CUDA_CHECK(cudaMemcpyAsync(pad_in.data(), d_xyz, (size_t)n * 3 * sizeof(float),
+                                   cudaMemcpyDeviceToDevice, I.stream));
+    XGS_CUDA_CHECK(cudaMemsetAsync(pad_in.data() + (size_t)n * 3, 0,
+                                   (size_t)(np - n) * 3 * sizeof(float), I.stream));
+
+    Deforms big = forward_impl(pad_in.data(), np, t, phase);
+
+    Deforms out;
+    out.n = n;
+    auto shrink = [&](const GpuBuffer& src, GpuBuffer& dst, int ch) {
+        dst.reset((size_t)n * ch);
+        XGS_CUDA_CHECK(cudaMemcpyAsync(dst.data(), src.data(), (size_t)n * ch * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, I.stream));
+    };
+    shrink(big.d_xyz, out.d_xyz, 3);
+    shrink(big.d_scaling, out.d_scaling, 3);
+    shrink(big.d_rotation, out.d_rotation, 4);
+    shrink(big.d_density, out.d_density, 1);
+    XGS_CUDA_CHECK(cudaStreamSynchronize(I.stream));
+    return out;
+}
+
+Deforms Deform::forward_impl(const float* d_xyz, int n, float t, float phase) {
     Impl& I = *impl_;
 
     // 1) hashgrid 编码
