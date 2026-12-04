@@ -3,7 +3,8 @@
 #   make                 # Step 1: 读包 + 相机自检（纯 CPU）
 #   make deform          # Step 2: 形变场（需要 third_party/tcnn）
 #   make render          # Step 3: 投影/光栅化前向
-#   make run / run-deform / run-render
+#   make volume          # Step 4: 3D 体素化前向
+#   make run / run-deform / run-render / run-volume
 #   make clean
 #
 # 先准备 tcnn（约 5 分钟）：
@@ -30,12 +31,17 @@ TCNN_LIBS := $(TCNN)/lib/libtiny-cuda-nn.a $(TCNN)/lib/libtiny-cuda-nn-resources
 RASTER_SRC := third_party/gs_ct_rasterizer/optim_to_render.cu \
               third_party/gs_ct_rasterizer/bin_and_sort_gaussians.cu \
               third_party/gs_ct_rasterizer/rasterize.cu
-CU_SRC     := src/deform.cu src/raster.cu $(RASTER_SRC)
+VOXEL_SRC  := third_party/gs_voxelizer/optim_to_render.cu \
+              third_party/gs_voxelizer/bin_and_sort_gaussians.cu \
+              third_party/gs_voxelizer/voxelize.cu
+
+CU_SRC     := src/deform.cu src/raster.cu src/voxel.cu src/gaussians.cu \
+              $(RASTER_SRC) $(VOXEL_SRC)
 CU_OBJ     := $(patsubst %.cu,$(BUILD)/%.o,$(CU_SRC))
 
 EXPORT_DIR ?= /tmp/cpp_export
 
-.PHONY: all run run-deform run-render clean deform render
+.PHONY: all run run-deform run-render run-volume clean deform render volume
 all: $(BUILD)/verify_package
 
 $(BUILD):
@@ -65,11 +71,24 @@ run-deform: $(BUILD)/verify_deform
 # ---- Step 3：投影 + 光栅化前向 ----
 render: $(BUILD)/verify_render
 $(BUILD)/verify_render: src/verify_render.cpp src/model.cpp src/camera.cpp \
-                        $(CU_OBJ) | $(BUILD)
+                        $(BUILD)/src/deform.o $(BUILD)/src/raster.o \
+                        $(BUILD)/src/gaussians.o \
+                        $(patsubst %.cu,$(BUILD)/%.o,$(RASTER_SRC)) | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lstdc++ -o $@
 
 run-render: $(BUILD)/verify_render
 	./$(BUILD)/verify_render $(EXPORT_DIR)
+
+# ---- Step 4：3D 体素化前向 ----
+volume: $(BUILD)/verify_volume
+$(BUILD)/verify_volume: src/verify_volume.cpp src/model.cpp src/camera.cpp \
+                        $(BUILD)/src/deform.o $(BUILD)/src/voxel.o \
+                        $(BUILD)/src/gaussians.o \
+                        $(patsubst %.cu,$(BUILD)/%.o,$(VOXEL_SRC)) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lstdc++ -o $@
+
+run-volume: $(BUILD)/verify_volume
+	./$(BUILD)/verify_volume $(EXPORT_DIR)
 
 clean:
 	rm -rf $(BUILD)

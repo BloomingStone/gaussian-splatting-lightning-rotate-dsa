@@ -261,6 +261,8 @@ def export_model(trainer, out_dir: str, with_golden: bool = True,
             "centering_affine": [float(x) for x in meta.centering_affine.reshape(-1)],
         },
         "aabb": None,
+        # golden 对齐用的评估时刻（C++ 自检直接读，避免两边硬编码）
+        "eval": {"time": float(time_s), "phase": float(phase)},
         "train_config": {
             "flow_multiplicative": bool(trainer.cfg.deform.flow_multiplicative),
             "enable_flow": bool(trainer.cfg.deform.enable_flow),

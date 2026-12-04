@@ -13,7 +13,7 @@ Python 侧 `xray_gs` 的 C++ 实现。
 | 1 | 读包 + 相机数学 | ✅ | `./build/verify_package <dir>` → PASS |
 | 2 | 形变场（hashgrid + 编码 + skip-MLP + 四元数） | ✅ | `./build/verify_deform` → relL2 ≤ 7e-4 |
 | 3 | 光栅化 CUDA 核（project + sort + 累积） | ✅ | `./build/verify_render` → PSNR 66.4 dB |
-| 4 | 体素化 CUDA 核 | ⬜ | 对齐 `golden/volume_*.npy` |
+| 4 | 体素化 CUDA 核（fact-gs `gs_voxelizer`） | ✅ | `./build/verify_volume` → relL2 3.8e-3 / dice 0.9986 |
 | 5 | 训练（反向 + Adam + densify） | ⬜ | — |
 
 ## 构建
@@ -23,8 +23,8 @@ Python 侧 `xray_gs` 的 C++ 实现。
 ```bash
 cd cpp
 bash scripts/build_tcnn.sh             # 首次：编译 tcnn 静态库（~5 min）
-make && make deform && make render     # Step 1 + 2 + 3
-make run && make run-deform && make run-render
+make && make deform && make render && make volume   # Step 1..4
+make run && make run-deform && make run-render && make run-volume
 ```
 
 导出包（含 golden）由 python 侧生成：
@@ -66,6 +66,39 @@ nvcc 在 device 端会静默算出错误结果**（不是报错、不是 NaN，�
 - glm 版本要用 **1.0.3**（`setup.py` 里 `GLM_VERSION = "1.0.3"`），
   fact-gs 的 `submodules/glm` 是 1.1.0，不要直接拿来用。
 - `--use_fast_math` 也照官方打开，保证与 python 后端逐位可比。
+
+## gs_voxelizer 的轴序（第二容易踩的坑）
+
+`gs_voxelizer` 的 kernel 参数是 **(z, y, x)** 语义，而且两个 kernel 用的
+轴序还不一样：
+
+| kernel | `vol_size` 顺序 | 用途 |
+|---|---|---|
+| `optim_to_render_forward` | `(nz, ny, nx)` | `.z` 槽位算 pixel.x、`.x` 槽位算 pixel.z |
+| `voxelize_forward` | `(nx, ny, nz)` | `blockIdx.x` ↔ world x |
+
+`vol_size_world` / `vol_center_pos` 一律按 `(ext_z, ext_y, ext_x)` 传。
+输出缓冲布局是 **`[z][y][x]`**（x 变化最快），形状为 `(nz, ny, nx)`。
+
+`src/voxel.cu` 已在内部完成换算，对外统一用仿射轴序 `(x, y, z)`；
+`align_volume()` 再做 perm/flip 对齐到 NIfTI 网格。
+
+另外两个 vendored 后端（`gs_ct_rasterizer` / `gs_voxelizer`）都有同签名的
+`get_tile_bin_edges(int, const int*, int2*)`，**不能链接进同一个可执行文件**。
+因此 `apply_deform` / `log_i_to_gray` 被拆到独立的 `src/gaussians.cu`，
+`verify_render` 与 `verify_volume` 各自只链一个后端。
+
+## 后端等价性（实测，Step 4 前置）
+
+同一份形变后参数分别喂给两个体素化后端（`xray_gaussian_rasterization_voxelization`
+与 `gs_voxelizer`），按仿射轴序对齐后：
+
+```
+relL2 ≈ 1.7e-5   corr = 0.9999927   dice(0.0344) = 0.9991
+```
+
+所以 R8（坐标约定不一致）风险已解除，可以直接拿 python 的
+`golden/volume` 做对齐目标。
 
 ## tcnn 集成注意
 

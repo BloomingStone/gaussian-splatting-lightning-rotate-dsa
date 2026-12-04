@@ -6,29 +6,10 @@
 
 #include <cuda_runtime.h>
 
+#include "xray_gs/gaussians.h"
 #include "xray_gs/gpu.h"
 
 namespace xgs {
-
-/// 把形变增量作用到高斯参数上（对应 python apply_deform）。
-/// 输出缓冲需由调用方预分配，长度分别为 n*3 / n*3 / n*4 / n。
-struct ApplyDeformArgs {
-    const float *means;      ///< (n,3) 世界坐标
-    const float *scales;     ///< (n,3) 已激活的 scale
-    const float *rotations;  ///< (n,4) wxyz 单位四元数
-    const float *density;    ///< (n)
-    const float *d_xyz;      ///< (n,3)
-    const float *d_scaling;  ///< (n,3)
-    const float *d_rotation; ///< (n,4)
-    const float *d_density;  ///< (n)
-    int n = 0;
-    /// true: density 相乘；false: 相加（stage1 用 false）
-    bool flow_multiplicative = false;
-};
-
-void apply_deform(const ApplyDeformArgs &a,
-                  float *out_means, float *out_scales, float *out_rotations,
-                  float *out_density, cudaStream_t stream = nullptr);
 
 /// 单相机前向渲染的输入。
 struct RenderArgs {
@@ -54,8 +35,5 @@ struct RenderArgs {
 ///   ``gray = exp(-clamp(log_i, 1e-3, 14.0))``
 /// 调用方负责做这一步与 HWC 重排。
 GpuBuffer render_log_i(const RenderArgs &a, cudaStream_t stream = nullptr);
-
-/// 把 log 累积图转成 DSA 灰度图（原地，H*W 元素）。
-void log_i_to_gray(GpuBuffer &log_i, cudaStream_t stream = nullptr);
 
 }  // namespace xgs
