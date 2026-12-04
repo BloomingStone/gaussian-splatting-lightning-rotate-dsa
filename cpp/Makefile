@@ -35,6 +35,12 @@ VOXEL_SRC  := third_party/gs_voxelizer/optim_to_render.cu \
               third_party/gs_voxelizer/bin_and_sort_gaussians.cu \
               third_party/gs_voxelizer/voxelize.cu
 
+# 两个后端都定义了 `__global__ get_tile_bin_edges`，同时链接必然重复定义。
+# 不动 vendored 源码，只给 voxelizer 后端及其调用方（src/voxel.cu）加一个重命名宏。
+VOXEL_DEFINE := -Dget_tile_bin_edges=get_tile_bin_edges_vox
+$(BUILD)/third_party/gs_voxelizer/%.o: NVCCFLAGS += $(VOXEL_DEFINE)
+$(BUILD)/src/voxel.o: NVCCFLAGS += $(VOXEL_DEFINE)
+
 CU_SRC     := src/deform.cu src/raster.cu src/voxel.cu src/gaussians.cu src/loss.cu \
               src/densify.cu \
               $(RASTER_SRC) $(VOXEL_SRC)
@@ -111,6 +117,20 @@ $(BUILD)/verify_densify: src/verify_densify.cpp src/model.cpp src/camera.cpp \
 
 run-s8: $(BUILD)/verify_densify
 	./$(BUILD)/verify_densify $(EXPORT_DIR)
+
+# ---- Step 9：端到端 CLI（体素化 + 渲染 + NIfTI）----
+xgs: $(BUILD)/xgs
+$(BUILD)/xgs: src/xgs_main.cpp src/pipeline.cu src/nifti.cpp src/model.cpp \
+              src/camera.cpp $(BUILD)/src/deform.o $(BUILD)/src/raster.o \
+              $(BUILD)/src/voxel.o $(BUILD)/src/gaussians.o \
+              $(BUILD)/src/densify.o \
+              $(patsubst %.cu,$(BUILD)/%.o,$(RASTER_SRC)) \
+              $(patsubst %.cu,$(BUILD)/%.o,$(VOXEL_SRC)) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lz -lstdc++ -o $@
+
+run-xgs: $(BUILD)/xgs
+	./$(BUILD)/xgs info --export $(EXPORT_DIR)
+	./$(BUILD)/xgs extract --export $(EXPORT_DIR) --out /tmp/xgs_out
 
 # ---- Step 3：投影 + 光栅化前向 ----
 render: $(BUILD)/verify_render

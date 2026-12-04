@@ -18,7 +18,7 @@ Python 侧 `xray_gs` 的 C++ 实现。
 | 6 | 渲染+形变联合反向 | ✅ | `./build/verify_step6` → relL2 ≤ 2.1%（两密度分支） |
 | 7 | L1/L2 + SSIM 损失及反向 | ✅ | `./build/verify_loss` → loss rel ≤ 6e-5, grad relL2 1.5e-4 |
 | 8 | densify / 密度控制器 | ✅ | `./build/verify_densify` → 参数 1e-8，Adam 矩逐位相同 |
-| 9 | NIfTI + CLI + exe | ⬜ | — |
+| 9 | NIfTI + CLI + exe | ✅ | `./build/xgs extract` → relL2 3.8e-3 / dice 0.9986；`xgs render` → 66.4 dB |
 
 ## 构建
 
@@ -234,3 +234,41 @@ cameras       : 180 个
 
 `camera_center` 的 3e-3 mm 差异来自 Python 侧用 **fp32** 求逆、C++ 用 fp64 重算，
 相对误差 4e-6（体素间距 0.39 mm），可忽略。
+
+## 端到端 CLI（Step 9）
+
+```bash
+make xgs
+
+./build/xgs info    --export /tmp/cpp_export
+./build/xgs extract --export /tmp/cpp_export --out /tmp/out            # density/label NIfTI
+./build/xgs volume  --export /tmp/cpp_export --out /tmp/v.bin          # 裸 float32
+./build/xgs render  --export /tmp/cpp_export --out /tmp/out --cam 0    # PGM
+./build/xgs render  --export /tmp/cpp_export --out /tmp/out --cam all --raw  # float bin
+```
+
+`extract` 与 python `export.py::export_volume` 等价（阈值默认 0.0344），
+`render` 与 2D 评估逐相机渲染等价。
+
+### 踩坑记录
+
+**导出包里的 `scales` / `rotations` / `density` 已经是激活后的值。**
+`export_model.py` 存的是 `get_scales()` / `get_rotations()` / `get_density()`，
+不是 raw 参数。C++ 侧直接上传使用即可，**不能再套一层 softplus / normalize**，
+否则体积最大值会差 3.5 倍。raw 参数只在训练（densify / Adam）时才需要。
+
+**NIfTI-1 的数据排列是第一维变化最快（列主序）。**
+调用方给的是 C 连续的 `[i][j][k]`（k 最快），直接 `memcpy` 后 nibabel 会读成
+F 连续数组，体数据整体转置（表现为 relL2 ≈ 1 但排序后完全一致）。
+`write_nifti` 内部按 `(k, j, i)` 重排一次即可。
+
+**渲染必须用相机自己的 `time` / `phase`。**
+4D 序列里每个投影的时刻不同（cam0 t=0.000、cam1 t=0.006、cam2 t=0.011...），
+统一用包的 `eval.time` 会让除首帧外的相机 PSNR 从 66 dB 掉到 36~42 dB。
+`Pipeline::render` 在 time/phase 传负数时自动用 `Camera.time/phase`。
+
+**两个 vendored 后端符号冲突。**
+`gs_ct_rasterizer` 与 `gs_voxelizer` 都定义了 `__global__ get_tile_bin_edges`，
+同时链接必然 `multiple definition`。不动 vendored 源码，只给 voxelizer 后端
+及其调用方 `src/voxel.cu` 加编译期重命名：
+`-Dget_tile_bin_edges=get_tile_bin_edges_vox`。
