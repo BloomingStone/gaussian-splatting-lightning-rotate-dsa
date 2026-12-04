@@ -186,7 +186,23 @@ GpuBuffer render_log_i_cached(const RenderArgs& a, RenderCache& cache,
 
 RenderGrads render_log_i_backward(const RenderArgs& a, const RenderCache& cache,
                                   const float* dL_dlog_i, cudaStream_t stream) {
-    if (!cache.valid) throw std::runtime_error("render_log_i_backward: cache 未填充");
+    if (!cache.valid) {
+        // 前向没有任何高斯命中 tile（整幅图为 0）。此时损失对参数的梯度恒为 0，
+        // 训练早期很容易出现，不能当错误抛。
+        RenderGrads g;
+        g.n = a.n;
+        g.d_means.reset((size_t)a.n * 3);
+        g.d_scales.reset((size_t)a.n * 3);
+        g.d_rotations.reset((size_t)a.n * 4);
+        g.d_density.reset((size_t)a.n * 1);
+        g.d_pos2d.reset((size_t)a.n * 2);
+        for (GpuBuffer* b : {&g.d_means, &g.d_scales, &g.d_rotations, &g.d_density,
+                             &g.d_pos2d}) {
+            XGS_CUDA_CHECK(cudaMemsetAsync(b->data(), 0, b->size() * 4, stream));
+        }
+        XGS_CUDA_CHECK(cudaStreamSynchronize(stream));
+        return g;
+    }
     const int n = a.n;
     const uint2 image_size = make_uint2(static_cast<unsigned>(a.width),
                                         static_cast<unsigned>(a.height));
@@ -226,6 +242,13 @@ RenderGrads render_log_i_backward(const RenderArgs& a, const RenderCache& cache,
     g.d_scales.reset((size_t)n * 3);
     g.d_rotations.reset((size_t)n * 4);
     g.d_density = std::move(d_inten);
+    // optim_to_render_backward 对 radii<=0 的高斯直接 return（不写输出），
+    // 所以这三个缓冲必须先清零。否则 cudaMalloc 复用的残留数据会当成梯度，
+    // 实测能让 d_means 偏大 1e5 倍（Step 6 的独立测试恰好拿到干净内存，
+    // 掩盖了这个 bug；接进训练循环（image_loss 先分配过一批临时缓冲）才暴露）。
+    for (GpuBuffer* b : {&g.d_means, &g.d_scales, &g.d_rotations}) {
+        XGS_CUDA_CHECK(cudaMemsetAsync(b->data(), 0, b->size() * 4, stream));
+    }
     optim_to_render_backward<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
         n, reinterpret_cast<const float3*>(a.means),
         reinterpret_cast<const float3*>(a.scales),

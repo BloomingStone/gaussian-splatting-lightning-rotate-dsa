@@ -17,6 +17,7 @@
 
 #include "xray_gs/nifti.h"
 #include "xray_gs/pipeline.h"
+#include "xray_gs/trainer.h"
 
 using namespace xgs;
 
@@ -29,6 +30,7 @@ static void usage() {
         "  extract  --export DIR --out DIR [--time T] [--phase P] [--threshold X]\n"
         "  render   --export DIR --out DIR [--cam N|all] [--time T] [--phase P]\n"
         "  volume   --export DIR --out FILE [--time T] [--phase P]\n"
+        "  train    --export TRAIN_DIR [--steps N]\n"
         "\n"
         "示例:\n"
         "  xgs extract --export /tmp/cpp_export --out /tmp/out\n"
@@ -39,6 +41,7 @@ struct Args {
     std::string cmd, exp, out, cam = "0";
     float time = -1.f, phase = -1.f, threshold = 0.0344f;
     bool raw = false;
+    int steps = 0;
 };
 
 static bool parse(int argc, char** argv, Args& a) {
@@ -56,6 +59,7 @@ static bool parse(int argc, char** argv, Args& a) {
         else if (k == "--phase") a.phase = std::strtof(next().c_str(), nullptr);
         else if (k == "--threshold") a.threshold = std::strtof(next().c_str(), nullptr);
         else if (k == "--raw") a.raw = true;
+        else if (k == "--steps") a.steps = std::atoi(next().c_str());
         else if (k == "-h" || k == "--help") return false;
         else {
             std::fprintf(stderr, "未知参数: %s\n", k.c_str());
@@ -98,6 +102,21 @@ int main(int argc, char** argv) {
     if (!parse(argc, argv, a)) {
         usage();
         return 1;
+    }
+
+    // train 只需要可训练包（不带 model.json 的推理字段）
+    if (a.cmd == "train") {
+        try {
+            std::vector<TrainStepLog> log = run_training(a.exp, a.steps, true);
+            if (log.empty()) return 1;
+            std::printf("最终: loss=%.6f gray=%.6f ssim=%.6f n_gauss=%d\n",
+                        log.back().loss, log.back().gray, log.back().ssim,
+                        log.back().n_gauss);
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "训练出错: %s\n", e.what());
+            return 3;
+        }
     }
 
     try {

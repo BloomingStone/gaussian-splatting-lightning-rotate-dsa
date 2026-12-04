@@ -73,6 +73,9 @@ public:
     /// 一次 Adam 更新（step 从 1 开始），完成后自动同步到 tcnn 参数。
     void adam_step(float lr, float beta1, float beta2, float eps, int step);
 
+    /// 把每个模块的 fp32 梯度落盘为 `<prefix><name>.bin`（调试用）。
+    void dump_grads(const std::string& prefix) const;
+
     /// 按 tensors_bin 张量名取 fp32 梯度/参数指针；返回元素数，找不到返回 0。
     size_t param_grad(const std::string& name, const float** grad,
                       const float** master);

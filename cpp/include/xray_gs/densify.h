@@ -47,6 +47,21 @@ struct GaussianStore {
     /// 梯度清零。
     void zero_grad(cudaStream_t stream = nullptr);
 
+    /// 直接从 device 上拷贝四类参数的梯度（apply_deform_backward 的输出）。
+    void set_grads(const float* d_means, const float* d_scales,
+                   const float* d_rotations, const float* d_density,
+                   cudaStream_t stream = nullptr);
+
+    /// 把「对激活后参数」的梯度链式回传到 raw 参数（就地改写 g_scales /
+    /// g_rotations / g_density）。
+    ///
+    /// 训练时 `apply_deform` 的输入是激活后的 scale/rotation/density，所以
+    /// `apply_deform_backward` 给出的也是激活空间的梯度，必须再乘：
+    ///   scale : softplus'(raw)                   (= sigmoid, raw>10 时为 1)
+    ///   rot   : (g - (q̂·g)·q̂)/|q|               (L2 归一化的反向)
+    ///   density: MU_WATER * softplus'(raw)
+    void chain_activation_backward(cudaStream_t stream = nullptr);
+
     /// 按 idx 追加行：参数值拷贝，Adam 矩置零（对应 python `_cat_and_sync`）。
     ///
     /// @param tile false = 逐个元素连续重复 N 次（repeat_interleave）；

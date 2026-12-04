@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Step 10：导出「可训练包」并用 PyTorch 跑同样步数，产出对齐基准。
+
+导出到 <out>：
+  train.json    相机全量字段 + 配置快照 + 调度参数
+  gt.bin        N 张 GT 投影（单通道 float32，按训练顺序）
+  order.bin     N 个相机下标（训练顺序，直接回放，避免复现 torch 的 shuffle）
+  init_gauss.bin 初始高斯 raw 参数（means/scales/rotations/density）
+  py_loss.bin   PyTorch 每步的 total / gray / ssim（N×3 float32）
+
+为了能逐项对齐，默认关掉这几项（C++ 侧对应地先不实现）：
+  - depth 正则（w_depth_conc / w_depth_scale 置 0）
+  - 自适应时间抖动 AST（enable_ast=False）
+
+用法：
+    python cpp/tools/py_step10_train_pkg.py \
+        --config configs/xray_gs/stage1.yaml --steps 800 --out /tmp/cpp_train
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+import numpy as np
+import torch
+
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, REPO)
+
+from xray_gs.config import load_config  # noqa: E402
+import xray_gs.trainer as trainer_mod  # noqa: E402
+from xray_gs.trainer import Trainer  # noqa: E402
+
+
+def cam_to_json(c) -> dict:
+    return {
+        "idx": int(getattr(c, "idx", c.idx)) if hasattr(c, "idx") else None,
+        "R": [float(x) for x in c.R.reshape(-1)],
+        "T": [float(x) for x in c.T.reshape(-1)],
+        "fx": float(c.fx),
+        "fy": float(c.fy),
+        "cx": float(c.cx),
+        "cy": float(c.cy),
+        "width": float(c.width),
+        "height": float(c.height),
+        "znear": float(getattr(c, "znear", 0.01)),
+        "zfar": float(getattr(c, "zfar", 1e5)),
+        "time": float(c.time.item() if hasattr(c.time, "item") else c.time),
+        "phase": float(c.phase.item() if hasattr(c.phase, "item") else c.phase),
+        "world_to_camera": [float(x) for x in c.world_to_camera.reshape(-1)],
+        "full_projection": [float(x) for x in c.full_projection.reshape(-1)],
+        "camera_center": [float(x) for x in c.camera_center.reshape(-1)],
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default="configs/xray_gs/stage1.yaml")
+    ap.add_argument("--steps", type=int, default=800)
+    ap.add_argument("--out", default="/tmp/cpp_train")
+    ap.add_argument("--keep-depth", action="store_true",
+                    help="保留 depth 正则（C++ 侧暂未实现，对比会不一致）")
+    ap.add_argument("--keep-ast", action="store_true", help="保留 AST 抖动")
+    ap.add_argument("--init-from", default=None,
+                    help="从 checkpoint 续训（推荐：这样两边从同一个非平凡状态出发，"
+                         "densify 也能真实触发）")
+    ap.add_argument("--weights-dir", default="/tmp/cpp_export",
+                    help="提供 model.json + tensors.bin（初始形变场权重）的目录")
+    args = ap.parse_args()
+
+    os.makedirs(args.out, exist_ok=True)
+    cfg = load_config(args.config)
+    cfg.max_steps = args.steps
+    if not args.keep_depth:
+        cfg.loss.w_depth_conc = 0.0
+        cfg.loss.w_depth_scale = 0.0
+    if not args.keep_ast:
+        cfg.deform_opt.enable_ast = False
+    cfg.val_every = 0
+    cfg.log_every = 10 ** 9
+    cfg.save_iterations = []
+    if args.init_from:
+        cfg.init_from = args.init_from
+
+    torch.manual_seed(cfg.seed)
+    np.random.seed(cfg.seed)
+
+    tr = Trainer(cfg)
+    n = tr.gaussians.n_gaussians
+    print(f"n_gauss={n}  max_steps={cfg.max_steps}  "
+          f"flow={cfg.deform.enable_flow}  mult={cfg.deform.flow_multiplicative}")
+
+    # ---- 初始高斯（训练前）----
+    init = {}
+    for k in ("means", "density", "scales", "rotations"):
+        init[k] = tr.gaussians.gaussians[k].detach().cpu().numpy().astype(np.float32)
+    for k, v in init.items():
+        v.tofile(os.path.join(args.out, f"init_{k}.bin"))
+
+    # ---- 形变场初始权重（C++ Deform 需要 model.json + tensors.bin）----
+    import shutil
+    for fn in ("model.json", "tensors.bin"):
+        src = os.path.join(args.weights_dir, fn)
+        if not os.path.exists(src):
+            raise SystemExit(f"缺 {src}（用 --weights-dir 指定）")
+        shutil.copyfile(src, os.path.join(args.out, fn))
+
+    # ---- 训练集相机 + 名称→下标 ----
+    train_set = tr.train_loader.dataset
+    names = [p.name for p in train_set.image_paths]
+    name2idx = {nm: i for i, nm in enumerate(names)}
+    cams = [cam_to_json(c) for c in train_set.cameras]
+    H = int(cams[0]["height"])
+    W = int(cams[0]["width"])
+
+    # ---- 逐步骤训练并记录 ----
+    losses = np.zeros((cfg.max_steps, 3), dtype=np.float32)
+    order = np.zeros(cfg.max_steps, dtype=np.int32)
+    gt = np.zeros((cfg.max_steps, H, W), dtype=np.float32)
+
+    orig_compute = trainer_mod.compute_loss
+
+    def patched(pred, gt_img, *a, **kw):
+        loss, metrics = orig_compute(pred, gt_img, *a, **kw)
+        cur = {
+            "loss": float(loss.detach()),
+            "gray": float(metrics["gray_loss"].detach()),
+            "ssim": float(metrics["ssim_loss"].detach()),
+        }
+        holder["cur"] = cur
+        return loss, metrics
+
+    holder: dict = {"cur": None}
+    trainer_mod.compute_loss = patched
+
+    ramp_steps = 2000
+    warm_up = cfg.deform_opt.warm_up
+    step = 0
+    while step < cfg.max_steps:
+        for item in tr.train_loader:
+            if step >= cfg.max_steps:
+                break
+            step += 1
+            cam, img, _ = item
+            i = name2idx[img.image_name]
+            order[step - 1] = i
+            gt[step - 1] = img.gt_image[0].detach().cpu().numpy()
+            tr.global_step = step
+            tr._train_step(step, item, False, ramp_steps, warm_up)
+            c = holder["cur"]
+            losses[step - 1] = (c["loss"], c["gray"], c["ssim"])
+            if step % 100 == 0 or step == 1:
+                print(f"  [{step}] loss={c['loss']:.6f} gray={c['gray']:.6f} "
+                      f"ssim={c['ssim']:.6f} n_gauss={tr.gaussians.n_gaussians}",
+                      flush=True)
+
+    trainer_mod.compute_loss = orig_compute
+
+    gt.tofile(os.path.join(args.out, "gt.bin"))
+    order.tofile(os.path.join(args.out, "order.bin"))
+    losses.tofile(os.path.join(args.out, "py_loss.bin"))
+
+    # ---- train.json ----
+    J = {
+        "format": "xray-gs-train/1",
+        "n_steps": int(cfg.max_steps),
+        "n_gauss_init": int(n),
+        "width": W,
+        "height": H,
+        "flow_multiplicative": bool(cfg.deform.flow_multiplicative),
+        "enable_flow": bool(cfg.deform.enable_flow),
+        "camera_extent": float(tr.camera_extent),
+        "prune_extent": float(tr.prune_extent),
+        "smooth_term_max_steps": float(tr.smooth_term_max_steps),
+        "ramp_steps": 2000,
+        "warm_up": int(warm_up),
+        "use_ast": bool(cfg.deform_opt.enable_ast),
+        "loss": {
+            "w_gray": cfg.loss.w_gray,
+            "w_ssim": cfg.loss.w_ssim,
+            "rgb_diff_loss": cfg.loss.rgb_diff_loss,
+            "w_d_density": cfg.loss.w_d_density,
+            "w_flow_gate": cfg.loss.w_flow_gate,
+            "w_flow_spatial_smooth": cfg.loss.w_flow_spatial_smooth,
+            "w_flow_temporal_smooth": cfg.loss.w_flow_temporal_smooth,
+            "w_depth_conc": cfg.loss.w_depth_conc,
+            "w_depth_scale": cfg.loss.w_depth_scale,
+        },
+        "gaussian_opt": {
+            "means_lr_init": cfg.gaussian_opt.means_lr_init,
+            "means_lr_final": cfg.gaussian_opt.means_lr_final,
+            "density_lr": cfg.gaussian_opt.density_lr,
+            "scales_lr": cfg.gaussian_opt.scales_lr,
+            "rotations_lr": cfg.gaussian_opt.rotations_lr,
+            "spatial_lr_scale": cfg.gaussian_opt.spatial_lr_scale,
+        },
+        "deform_opt": {
+            "lr": cfg.deform_opt.lr,
+            "flow_lr": cfg.deform_opt.flow_lr,
+            "lr_final_factor": cfg.deform_opt.lr_final_factor,
+            "eps": cfg.deform_opt.eps,
+            "warm_up": cfg.deform_opt.warm_up,
+        },
+        "densify": {
+            "enable": cfg.densify.enable,
+            "interval": cfg.densify.interval,
+            "densify_from_iter": cfg.densify.densify_from_iter,
+            "densify_until_frac": cfg.densify.densify_until_frac,
+            "grad_percentile": cfg.densify.grad_percentile,
+            "cull_density_threshold": cfg.densify.cull_density_threshold,
+            "percent_dense": cfg.densify.percent_dense,
+            "max_n_gaussians": cfg.densify.max_n_gaussians,
+            "enable_reset": cfg.densify.enable_reset,
+            "reset_interval": cfg.densify.reset_interval,
+            "reset_density_min": cfg.densify.reset_density_min,
+            "reset_density_scale": cfg.densify.reset_density_scale,
+        },
+        "cameras": cams,
+    }
+    with open(os.path.join(args.out, "train.json"), "w") as f:
+        json.dump(J, f)
+
+    print(f"已写出 {args.out}/  steps={cfg.max_steps}  final_loss={losses[-1,0]:.6f}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

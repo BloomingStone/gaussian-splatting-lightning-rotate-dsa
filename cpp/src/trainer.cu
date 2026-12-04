@@ -1,0 +1,345 @@
+// Step 10 实现：完整训练循环。
+#include "xray_gs/trainer.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
+#include <vector>
+
+#include <cuda_runtime.h>
+
+#include "xray_gs/deform.h"
+#include "xray_gs/densify.h"
+#include "xray_gs/gaussians.h"
+#include "xray_gs/gpu.h"
+#include "xray_gs/loss.h"
+#include "xray_gs/raster.h"
+
+namespace xgs {
+namespace {
+
+constexpr int kThreads = 256;
+
+/// d_density 的 ramp：加法分支 x *= a；乘法分支 x = 1 + (x-1)*a。
+__global__ void ramp_kernel(float* __restrict__ x, int n, float a, int mult) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    x[i] = mult ? (1.f + (x[i] - 1.f) * a) : (x[i] * a);
+}
+
+std::vector<float> read_f32(const std::string& p, size_t n) {
+    std::vector<float> v(n);
+    std::ifstream f(p, std::ios::binary);
+    if (!f) throw std::runtime_error("打不开 " + p);
+    f.read(reinterpret_cast<char*>(v.data()), (std::streamsize)(n * 4));
+    if (!f) throw std::runtime_error(p + " 读取不足");
+    return v;
+}
+
+std::vector<int> read_i32(const std::string& p, size_t n) {
+    std::vector<int> v(n);
+    std::ifstream f(p, std::ios::binary);
+    if (!f) throw std::runtime_error("打不开 " + p);
+    f.read(reinterpret_cast<char*>(v.data()), (std::streamsize)(n * 4));
+    if (!f) throw std::runtime_error(p + " 读取不足");
+    return v;
+}
+
+}  // namespace
+
+std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
+                                       bool verbose) {
+    TrainPackage pkg = load_train_package(dir);
+    const int N = n_steps > 0 ? std::min(n_steps, pkg.n_steps) : pkg.n_steps;
+    if (N <= 0) throw std::runtime_error("n_steps <= 0");
+
+    const int n0 = pkg.n_gauss_init;
+    const int H = pkg.height, W = pkg.width;
+    const size_t npx = (size_t)H * W;
+
+    std::printf("=== Step 10 训练 ===\n");
+    std::printf("n_gauss_init=%d  steps=%d  %dx%d  flow=%d mult=%d\n", n0, N, W, H,
+                (int)pkg.enable_flow, (int)pkg.flow_multiplicative);
+
+    // ---- 数据 ----
+    auto h_means = read_f32(dir + "/init_means.bin", (size_t)n0 * 3);
+    auto h_scales = read_f32(dir + "/init_scales.bin", (size_t)n0 * 3);
+    auto h_rots = read_f32(dir + "/init_rotations.bin", (size_t)n0 * 4);
+    auto h_dens = read_f32(dir + "/init_density.bin", (size_t)n0);
+    auto order = read_i32(dir + "/order.bin", (size_t)N);
+    auto gt_all = read_f32(dir + "/gt.bin", (size_t)N * npx);
+
+    // ---- 形变场（权重来自 model.json / tensors.bin）----
+    std::ifstream mf(dir + "/model.json");
+    if (!mf) throw std::runtime_error("训练包需要 model.json（形变场权重）");
+    std::string json_text((std::istreambuf_iterator<char>(mf)),
+                          std::istreambuf_iterator<char>());
+    std::ifstream bf(dir + "/tensors.bin", std::ios::binary | std::ios::ate);
+    if (!bf) throw std::runtime_error("训练包需要 tensors.bin");
+    const std::streamsize nb = bf.tellg();
+    bf.seekg(0);
+    std::vector<float> tbin((size_t)nb / 4);
+    bf.read(reinterpret_cast<char*>(tbin.data()), nb);
+
+    Deform deform(json_text, tbin, 0);
+    deform.set_training(true);
+
+    // ---- 高斯 ----
+    GaussianStore st;
+    st.init(n0, h_means.data(), h_scales.data(), h_rots.data(), h_dens.data());
+
+    // ---- densify ----
+    DensityController dens(pkg.densify);
+    dens.setup(st.n, pkg.camera_extent, pkg.prune_extent);
+
+    // ---- GT 缓冲 ----
+    GpuBuffer d_gt(npx);
+
+    const float spatial = pkg.spatial_lr_scale > 0 ? pkg.spatial_lr_scale
+                                                   : pkg.camera_extent;
+    const float means_lr_final = pkg.means_lr_final * spatial;
+    const float k_final = pkg.deform_lr_final_factor;
+    const float warm = (float)pkg.warm_up;
+    const float def_max_steps = 40000.f;
+
+    // 训练前在 camera0 的形变输出（设 XGS_DUMP_DIR 才落盘）
+    if (const char* dd = std::getenv("XGS_DUMP_DIR")) {
+        const std::string dump_dir = dd;
+        const Camera& c0 = pkg.cameras.at(0);
+        Deforms d0 = deform.forward(st.means.data(), st.n, (float)c0.time,
+                                    (float)c0.phase);
+        std::vector<float> h((size_t)st.n * 3);
+        d0.d_xyz.download(h.data(), h.size());
+        std::ofstream f(dump_dir + "/pre_d_xyz.bin", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(h.data()),
+                (std::streamsize)(h.size() * 4));
+        std::printf("camera0: t=%.6f p=%.6f\n", (float)c0.time, (float)c0.phase);
+    }
+
+    std::vector<TrainStepLog> log;
+    log.reserve((size_t)N);
+
+    for (int step = 1; step <= N; ++step) {
+        const Camera& cam = pkg.cameras.at((size_t)order[(size_t)step - 1]);
+        const int n = st.n;
+
+        // 1) 形变 + 密度 ramp
+        Deforms d = deform.forward(st.means.data(), n, (float)cam.time,
+                                   (float)cam.phase);
+        // python 里 ramp 是一个 autograd 节点，反向要乘 alpha，不能只改前向
+        const float alpha =
+            pkg.ramp_steps <= 0
+                ? 1.f
+                : std::max(0.f, std::min(1.f, (float)(step - pkg.warm_up) /
+                                                   (float)pkg.ramp_steps));
+        if (alpha != 1.f) {
+            ramp_kernel<<<(n + kThreads - 1) / kThreads, kThreads>>>(
+                d.d_density.data(), n, alpha, pkg.flow_multiplicative ? 1 : 0);
+            XGS_CUDA_CHECK(cudaGetLastError());
+        }
+
+        // 2) apply_deform —— 输入必须是**激活后**的 scale/rotation/density
+        GpuBuffer nm((size_t)n * 3), ns((size_t)n * 3), nr((size_t)n * 4),
+            nd((size_t)n);
+        GpuBuffer act_s = st.activated_scales();
+        GpuBuffer act_r = st.normalized_rotations();
+        GpuBuffer act_d = st.activated_density();
+        ApplyDeformArgs ad{};
+        ad.means = st.means.data();
+        ad.scales = act_s.data();
+        ad.rotations = act_r.data();
+        ad.density = act_d.data();
+        ad.d_xyz = d.d_xyz.data();
+        ad.d_scaling = d.d_scaling.data();
+        ad.d_rotation = d.d_rotation.data();
+        ad.d_density = d.d_density.data();
+        ad.n = n;
+        ad.flow_multiplicative = pkg.flow_multiplicative;
+        apply_deform(ad, nm.data(), ns.data(), nr.data(), nd.data());
+
+        // 3) 渲染（缓存反向中间量）
+        float w2c[16], proj[16];
+        for (int i = 0; i < 16; ++i) {
+            w2c[i] = (float)cam.world_to_camera[i];
+            proj[i] = (float)cam.full_projection[i];
+        }
+        RenderArgs ra{};
+        ra.n = n;
+        ra.means = nm.data();
+        ra.scales = ns.data();
+        ra.rotations = nr.data();
+        ra.intensity = nd.data();
+        ra.world_to_camera = w2c;
+        ra.full_projection = proj;
+        ra.tan_fovx = (float)std::tan(cam.fov_x() * 0.5);
+        ra.tan_fovy = (float)std::tan(cam.fov_y() * 0.5);
+        ra.height = H;
+        ra.width = W;
+        ra.mode = 1;
+
+        RenderCache cache;
+        GpuBuffer log_i = render_log_i_cached(ra, cache);
+
+        // 4) 损失
+        d_gt.upload(gt_all.data() + (size_t)(step - 1) * npx, npx);
+        ImageLossArgs la{};
+        la.log_i = log_i.data();
+        la.gt = d_gt.data();
+        la.height = H;
+        la.width = W;
+        la.w_gray = pkg.w_gray;
+        la.w_ssim = pkg.w_ssim;
+        la.diff_loss = pkg.diff_is_l2 ? 1 : 0;
+        ImageLossResult lr = image_loss(la);
+
+        // 5) 反向
+        RenderGrads rg = render_log_i_backward(ra, cache, lr.d_log_i.data());
+
+        ApplyDeformBwdArgs ba{};
+        ba.means = st.means.data();
+        ba.scales = act_s.data();
+        ba.rotations = act_r.data();
+        ba.density = act_d.data();
+        ba.d_scaling = d.d_scaling.data();
+        ba.d_rotation = d.d_rotation.data();
+        ba.d_density = d.d_density.data();
+        ba.g_new_means = rg.d_means.data();
+        ba.g_new_scales = rg.d_scales.data();
+        ba.g_new_rotations = rg.d_rotations.data();
+        ba.g_new_density = rg.d_density.data();
+        ba.n = n;
+        ba.flow_multiplicative = pkg.flow_multiplicative;
+        ApplyDeformGrads ag = apply_deform_backward(ba);
+
+        // apply_deform_backward 给的是「激活空间」的梯度，链式回传到 raw
+        st.set_grads(ag.d_means.data(), ag.d_scales.data(), ag.d_rotations.data(),
+                     ag.d_density.data());
+        st.chain_activation_backward();
+
+        // 没有 flow 时 python 的 `d_density` 是 torch.full(常量)，不参与计算图，
+        // 因此梯度完全不回传到形变场。这里必须把它清零，否则会污染共享的
+        // embed_fn（实测会让 d_xyz 的一步更新偏差 2.5 倍）。
+        if (!pkg.enable_flow) {
+            XGS_CUDA_CHECK(cudaMemsetAsync(ag.d_d_density.data(), 0,
+                                           (size_t)n * sizeof(float)));
+        }
+        // ramp 的反向：dL/d(d_density_before) = alpha * dL/d(d_density_after)
+        if (alpha != 1.f) {
+            ramp_kernel<<<(n + kThreads - 1) / kThreads, kThreads>>>(
+                ag.d_d_density.data(), n, alpha, /*mult=*/0);
+            XGS_CUDA_CHECK(cudaGetLastError());
+        }
+
+        deform.zero_grad();
+        deform.backward(ag.d_d_xyz.data(), ag.d_d_scaling.data(),
+                        ag.d_d_rotation.data(), ag.d_d_density.data(), n);
+
+        if (const char* dp = std::getenv("XGS_DUMP_GRAD")) {
+            auto dumpv = [&](const char* nm, GpuBuffer& b) {
+                std::vector<float> h(b.size());
+                b.download(h.data(), h.size());
+                std::ofstream f(std::string(dp) + nm, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(h.data()),
+                        (std::streamsize)(h.size() * 4));
+            };
+            dumpv("_dxyz.bin", ag.d_d_xyz);
+            dumpv("_dscaling.bin", ag.d_d_scaling);
+            dumpv("_gmean.bin", rg.d_means);
+            dumpv("_dlogi.bin", lr.d_log_i);
+            deform.dump_grads(std::string(dp) + "__");
+            std::exit(0);
+        }
+
+        // 6) densify（python 在 opt.step 之前）
+        if (pkg.densify.enable) {
+            dens.update_states(rg.d_pos2d.data(), cache.radii.data(), st.n);
+            dens.after_backward(st, step, N, /*d_density_mean=*/nullptr, 0,
+                                /*d_unit_noise=*/nullptr, /*out_plan=*/nullptr);
+        }
+
+        // 7) Adam
+        {
+            const float s = std::min((float)step / (float)N, 1.f);
+            // python 的 LambdaLR 在第 1 步用的是 last_epoch=0 -> s=(step-1)/max_steps
+            const float sl = std::min((float)(step - 1) / (float)N, 1.f);
+            (void)s;
+            const float lr_means = std::exp(std::log(pkg.means_lr_init) * (1.f - sl) +
+                                            std::log(means_lr_final) * sl);
+            st.adam_step(lr_means, pkg.scales_lr, pkg.rotations_lr, pkg.density_lr);
+
+            const float frac = std::min((float)(step - 1 - warm) / (def_max_steps - warm),
+                                        1.f);
+            const float lr_def = pkg.deform_lr * std::pow(k_final, frac);
+            deform.adam_step(lr_def, 0.9f, 0.999f, pkg.deform_eps, step);
+        }
+
+        TrainStepLog e;
+        e.loss = lr.loss;
+        e.gray = lr.gray;
+        e.ssim = lr.ssim_metric;
+        e.n_gauss = st.n;
+        log.push_back(e);
+        if (verbose && (step % 100 == 0 || step <= 5)) {
+            std::printf("  [%d] loss=%.6f gray=%.6f ssim=%.6f n_gauss=%d\n", step,
+                        e.loss, e.gray, e.ssim, e.n_gauss);
+            std::fflush(stdout);
+        }
+    }
+    // 落盘「训练后形变场」的某个相机输出（设 XGS_DUMP_DIR 才落盘）
+    if (const char* dd = std::getenv("XGS_DUMP_DIR")) {
+        const std::string dump_dir = dd;
+        const Camera& c0 = pkg.cameras.at(0);
+        Deforms d0 = deform.forward(st.means.data(), st.n, (float)c0.time,
+                                    (float)c0.phase);
+        auto dumpd = [&](const char* nm, GpuBuffer& b) {
+            std::vector<float> h(b.size());
+            b.download(h.data(), h.size());
+            std::ofstream f(dir + "/" + nm, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(h.data()),
+                    (std::streamsize)(h.size() * 4));
+        };
+        dumpd("out_d_xyz.bin", d0.d_xyz);
+        dumpd("out_d_scaling.bin", d0.d_scaling);
+        dumpd("out_d_rotation.bin", d0.d_rotation);
+        dumpd("out_d_density.bin", d0.d_density);
+    }
+
+    if (const char* dd = std::getenv("XGS_DUMP_DIR")) {
+        const std::string dump_dir = dd;
+        std::vector<float> h;
+        auto dump = [&](const char* nm, GpuBuffer& b) {
+            h.resize(b.size());
+            b.download(h.data(), h.size());
+            std::ofstream f(dir + "/" + nm, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(h.data()),
+                    (std::streamsize)(h.size() * 4));
+        };
+        dump("out_means.bin", st.means);
+        dump("out_scales.bin", st.scales);
+        dump("out_rotations.bin", st.rotations);
+        dump("out_density.bin", st.density);
+        dump("out_m_means.bin", st.m_means);
+        dump("out_v_means.bin", st.v_means);
+        dump("out_g_means.bin", st.g_means);
+    }
+
+    // 落盘逐步日志，便于和 py_loss.bin 对齐
+    {
+        std::vector<float> flat((size_t)N * 3);
+        for (int i = 0; i < N; ++i) {
+            flat[(size_t)i * 3 + 0] = log[(size_t)i].loss;
+            flat[(size_t)i * 3 + 1] = log[(size_t)i].gray;
+            flat[(size_t)i * 3 + 2] = log[(size_t)i].ssim;   // 注意：SSIM 原值
+        }
+        std::ofstream f(dir + "/cpp_loss.bin", std::ios::binary);
+        f.write(reinterpret_cast<const char*>(flat.data()),
+                (std::streamsize)(flat.size() * 4));
+    }
+    return log;
+}
+
+}  // namespace xgs

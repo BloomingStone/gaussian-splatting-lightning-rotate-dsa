@@ -1,6 +1,8 @@
 // 形变场实现：tcnn(hashgrid + MLP) 串联 + 少量逐元素 kernel。
 #include "xray_gs/deform.h"
 
+#include <fstream>
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -816,6 +818,28 @@ void Deform::sync_inference_params() {
     for (auto& b : I.mov_blocks) sync(b);
     sync(I.w_xyz.net); sync(I.w_scaling.net); sync(I.w_axial.net); sync(I.w_density.net);
     XGS_CUDA_CHECK(cudaStreamSynchronize(I.stream));
+}
+
+void Deform::dump_grads(const std::string& prefix) const {
+    const Impl& I = *impl_;
+    auto one = [&](const TMod& t) {
+        if (t.grad_f32.size() == 0) return;
+        std::vector<float> h(t.grad_f32.size());
+        t.grad_f32.download(h.data(), h.size());
+        std::string fn = prefix + t.name + ".bin";
+        for (char& c : fn) {
+            if (c == '/' || c == ' ') c = '_';
+        }
+        std::ofstream f(fn, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(h.data()),
+                (std::streamsize)(h.size() * 4));
+        std::fprintf(stderr, "[grad] %-40s n=%zu\n", t.name.c_str(), h.size());
+    };
+    one(I.embed_fn); one(I.flow_out); one(I.mov_out);
+    for (auto& b : I.flow_blocks) one(b);
+    for (auto& b : I.mov_blocks) one(b);
+    one(I.w_xyz.net); one(I.w_scaling.net); one(I.w_axial.net);
+    one(I.w_density.net);
 }
 
 void Deform::adam_step(float lr, float beta1, float beta2, float eps, int step) {

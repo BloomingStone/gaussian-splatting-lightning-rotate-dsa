@@ -78,6 +78,47 @@ __global__ void normalize_rot_kernel(const float* __restrict__ q,
         make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
 }
 
+/// softplus'(x)：x>threshold 时为 1，否则 sigmoid(x)。用 double 避开 fast-math。
+__device__ __forceinline__ float softplus_grad(float x) {
+    if (x > kSoftplusThreshold) return 1.f;
+    return (float)(1.0 / (1.0 + exp(-(double)x)));
+}
+
+__global__ void activation_bwd_kernel(const float* __restrict__ raw_s,
+                                      const float* __restrict__ raw_r,
+                                      const float* __restrict__ raw_d,
+                                      float* __restrict__ g_s,
+                                      float* __restrict__ g_r,
+                                      float* __restrict__ g_d, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    // scale: softplus 的反向
+    for (int c = 0; c < 3; ++c) {
+        g_s[(size_t)i * 3 + c] *= softplus_grad(raw_s[(size_t)i * 3 + c]);
+    }
+    // rotation: q̂ = q/|q| 的反向
+    {
+        const float4 q = reinterpret_cast<const float4*>(raw_r)[i];
+        float4 g = reinterpret_cast<float4*>(g_r)[i];
+        const float len = sqrtf(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w);
+        if (len > 0.f) {
+            const float inv = 1.f / len;
+            const float qx = q.x * inv, qy = q.y * inv, qz = q.z * inv,
+                        qw = q.w * inv;
+            const float dot = qx * g.x + qy * g.y + qz * g.z + qw * g.w;
+            g.x = (g.x - qx * dot) * inv;
+            g.y = (g.y - qy * dot) * inv;
+            g.z = (g.z - qz * dot) * inv;
+            g.w = (g.w - qw * dot) * inv;
+        } else {
+            g = make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+        reinterpret_cast<float4*>(g_r)[i] = g;
+    }
+    // density: MU_WATER * softplus(raw)
+    g_d[i] *= kMuWater * softplus_grad(raw_d[i]);
+}
+
 // ---------------------------------------------------------------------------
 // 统计量累积
 // ---------------------------------------------------------------------------
@@ -370,6 +411,30 @@ void gather_all(GaussianStore& st, const std::vector<int>& src,
 
 void GaussianStore::gather_rows(const std::vector<int>& src, cudaStream_t stream) {
     gather_all(*this, src, stream);
+}
+
+void GaussianStore::set_grads(const float* d_men, const float* d_sca,
+                              const float* d_rot, const float* d_den,
+                              cudaStream_t stream) {
+    auto cp = [&](GpuBuffer& dst, const float* src) {
+        if (src && dst.size()) {
+            XGS_CUDA_CHECK(cudaMemcpyAsync(dst.data(), src, dst.size() * 4,
+                                           cudaMemcpyDeviceToDevice, stream));
+        }
+    };
+    cp(g_means, d_men);
+    cp(g_scales, d_sca);
+    cp(g_rotations, d_rot);
+    cp(g_density, d_den);
+}
+
+void GaussianStore::chain_activation_backward(cudaStream_t stream) {
+    if (n <= 0) return;
+    activation_bwd_kernel<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        scales.data(), rotations.data(), density.data(), g_scales.data(),
+        g_rotations.data(), g_density.data(), n);
+    XGS_CUDA_CHECK(cudaGetLastError());
+    XGS_CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 void GaussianStore::append_from(const std::vector<int>& idx, int repeats,

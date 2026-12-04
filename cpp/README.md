@@ -272,3 +272,48 @@ F 连续数组，体数据整体转置（表现为 relL2 ≈ 1 但排序后完�
 同时链接必然 `multiple definition`。不动 vendored 源码，只给 voxelizer 后端
 及其调用方 `src/voxel.cu` 加编译期重命名：
 `-Dget_tile_bin_edges=get_tile_bin_edges_vox`。
+
+## 完整训练流程（Step 10）
+
+```bash
+# 1) 导出可训练包 + PyTorch 基准（同一 checkpoint 续训，densify 会真实触发）
+python cpp/tools/py_step10_train_pkg.py \
+    --config configs/xray_gs/stage1.yaml --steps 800 --out /tmp/cpp_train \
+    --init-from /tmp/xray_gs_stage1_full/checkpoints/step=20000.ckpt
+
+# 2) C++ 训练
+./build/xgs train --export /tmp/cpp_train --steps 800
+# 逐步 loss 落在 /tmp/cpp_train/cpp_loss.bin，可与 py_loss.bin 直接对比
+```
+
+链路：`deform(time,phase)` → 密度 ramp → `apply_deform` → 渲染 → gray+SSIM
+→ 光栅化反向 → `apply_deform` 反向 → 激活链反向 → 形变场反向 → densify → Adam。
+
+实测（800 步，n=17624 → 16526）：loss 曲线相关系数 0.855，中位相对误差 4.8%，
+densify 后高斯数 16526 vs Python 16510。
+
+### 三个「独立测试通过、接进训练才暴露」的坑
+
+**1. `optim_to_render_backward` 不写不可见高斯。**
+它对 `radii <= 0` 的高斯直接 `return`，而 `raster.cu` 没有先清零输出缓冲。
+单独测（Step 6）时 `cudaMalloc` 恰好拿到干净内存，看不出问题；接进训练循环后
+`image_loss` 先分配释放了一批临时缓冲，`cudaMalloc` 复用**残留数据**，
+`d_means` 直接偏大 1e5 倍。修法：调用前 memset 三个输出缓冲。
+
+**2. 激活函数的反向链。**
+`apply_deform` 的输入是**激活后**的 scale/rotation/density，所以
+`apply_deform_backward` 给的也是激活空间梯度，必须再乘
+`softplus'(raw)` / `(g-(q̂·g)q̂)/|q|` / `MU_WATER·softplus'(raw)`。
+→ `GaussianStore::chain_activation_backward`。
+
+**3. 密度 ramp 与常量 d_density。**
+python 的 `deforms.d_density = d_density * alpha` 是 autograd 节点，反向要乘 alpha；
+而 stage1 没有 flow 时 `d_density` 是 `torch.full` 常量，梯度**完全不回传**到形变场
+（对照 python `named_parameters()` 可见 `combine_mlp.*`、`density_warp.0` 的
+`grad is None`）。C++ 必须显式把 `g_ddens` 清零，否则会污染共享的 `embed_fn`。
+
+### 尚未实现
+- depth 正则 (`w_depth_conc` / `w_depth_scale`)：stage1 配置里权重非 0（0.212/1.851），
+  对拍时两边都置 0
+- flow gate / flow 空间·时间平滑（`enable_flow=false` 时全为 0）
+- 自适应时间抖动 AST（对拍时关闭）
