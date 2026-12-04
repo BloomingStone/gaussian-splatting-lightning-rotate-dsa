@@ -48,7 +48,7 @@ CU_OBJ     := $(patsubst %.cu,$(BUILD)/%.o,$(CU_SRC))
 
 EXPORT_DIR ?= /tmp/cpp_export
 
-.PHONY: all run run-deform run-render run-volume run-bwd s6 run-s6 s7 run-s7 \
+.PHONY: s11 run-s11 all run run-deform run-render run-volume run-bwd s6 run-s6 s7 run-s7 \
         s8 run-s8 clean deform render volume bwd
 all: $(BUILD)/verify_package
 
@@ -128,6 +128,11 @@ $(BUILD)/xgs: src/xgs_main.cpp src/pipeline.cu src/nifti.cpp src/model.cpp \
               $(patsubst %.cu,$(BUILD)/%.o,$(RASTER_SRC)) \
               $(patsubst %.cu,$(BUILD)/%.o,$(VOXEL_SRC)) | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lz -lstdc++ -o $@
+
+# ---- Step 11：沿射线深度正则 ----
+s11: $(BUILD)/verify_depth
+$(BUILD)/verify_depth: src/verify_depth.cpp $(BUILD)/src/depth_reg.o | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $^ -lstdc++ -o $@
 
 run-xgs: $(BUILD)/xgs
 	./$(BUILD)/xgs info --export $(EXPORT_DIR)
