@@ -19,6 +19,9 @@ TrainPackage load_train_package(const std::string& dir) {
     p.n_gauss_init = J.at("n_gauss_init").get<int>();
     p.width = J.at("width").get<int>();
     p.height = J.at("height").get<int>();
+    if (J.contains("n_train_cams")) {
+        p.n_train_cams = J.at("n_train_cams").get<int>();
+    }
     p.flow_multiplicative = J.at("flow_multiplicative").get<bool>();
     p.enable_flow = J.at("enable_flow").get<bool>();
     p.camera_extent = J.at("camera_extent").get<float>();

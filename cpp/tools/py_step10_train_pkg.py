@@ -61,6 +61,9 @@ def main() -> int:
     ap.add_argument("--steps", type=int, default=800)
     ap.add_argument("--out", default="/tmp/cpp_train")
     ap.add_argument("--no-depth", action="store_true", help="关掉 depth 正则")
+    ap.add_argument("--no-train", action="store_true",
+                    help="只导出训练包，不跑 python 训练（C++ 侧会自行生成 "
+                         "depth_conc 采样与 AST 噪声）")
     ap.add_argument("--keep-ast", action="store_true", help="保留 AST 抖动")
     ap.add_argument("--init-from", default=None,
                     help="从 checkpoint 续训（推荐：这样两边从同一个非平凡状态出发，"
@@ -99,12 +102,18 @@ def main() -> int:
         v.tofile(os.path.join(args.out, f"init_{k}.bin"))
 
     # ---- 形变场初始权重（C++ Deform 需要 model.json + tensors.bin）----
-    import shutil
-    for fn in ("model.json", "tensors.bin"):
-        src = os.path.join(args.weights_dir, fn)
-        if not os.path.exists(src):
-            raise SystemExit(f"缺 {src}（用 --weights-dir 指定）")
-        shutil.copyfile(src, os.path.join(args.out, fn))
+    if args.no_train:
+        # 直接从当前 Trainer（未训练 = 随机初始化的形变场）导出
+        from xray_gs.export_model import export_model
+        export_model(tr, args.out, with_golden=False)
+        print("已从随机初始化的 deform 导出 model.json / tensors.bin")
+    else:
+        import shutil
+        for fn in ("model.json", "tensors.bin"):
+            src = os.path.join(args.weights_dir, fn)
+            if not os.path.exists(src):
+                raise SystemExit(f"缺 {src}（用 --weights-dir 指定）")
+            shutil.copyfile(src, os.path.join(args.out, fn))
 
     # ---- 训练集相机 + 名称→下标 ----
     train_set = tr.train_loader.dataset
@@ -144,7 +153,8 @@ def main() -> int:
     # ---- 逐步骤训练并记录 ----
     losses = np.zeros((cfg.max_steps, 3), dtype=np.float32)
     order = np.zeros(cfg.max_steps, dtype=np.int32)
-    gt = np.zeros((cfg.max_steps, H, W), dtype=np.float32)
+    # GT 按**相机**存（每个训练相机一张图），避免 max_steps 张图撑爆内存/磁盘
+    gt_cams = np.zeros((len(cams), H, W), dtype=np.float32)
 
     orig_compute = trainer_mod.compute_loss
 
@@ -172,19 +182,21 @@ def main() -> int:
             cam, img, _ = item
             i = name2idx[img.image_name]
             order[step - 1] = i
-            gt[step - 1] = img.gt_image[0].detach().cpu().numpy()
+            gt_cams[i] = img.gt_image[0].detach().cpu().numpy()
             tr.global_step = step
-            tr._train_step(step, item, cfg.deform_opt.enable_ast, ramp_steps, warm_up)
-            c = holder["cur"]
+            if not args.no_train:
+                tr._train_step(step, item, cfg.deform_opt.enable_ast, ramp_steps,
+                               warm_up)
+            c = holder["cur"] or {"loss": 0.0, "gray": 0.0, "ssim": 0.0}
             losses[step - 1] = (c["loss"], c["gray"], c["ssim"])
-            if step % 100 == 0 or step == 1:
+            if not args.no_train and (step % 100 == 0 or step == 1):
                 print(f"  [{step}] loss={c['loss']:.6f} gray={c['gray']:.6f} "
                       f"ssim={c['ssim']:.6f} n_gauss={tr.gaussians.n_gaussians}",
                       flush=True)
 
     trainer_mod.compute_loss = orig_compute
 
-    gt.tofile(os.path.join(args.out, "gt.bin"))
+    gt_cams.tofile(os.path.join(args.out, "gt_cams.bin"))
     _il.torch.randperm = _orig_randperm
     if cfg.deform_opt.enable_ast:
         trainer_mod.torch.randn = _orig_randn
@@ -209,6 +221,7 @@ def main() -> int:
         "train_set_length": len(tr.train_loader.dataset),
         "width": W,
         "height": H,
+        "n_train_cams": len(cams),
         "flow_multiplicative": bool(cfg.deform.flow_multiplicative),
         "enable_flow": bool(cfg.deform.enable_flow),
         "camera_extent": float(tr.camera_extent),

@@ -41,6 +41,22 @@ std::vector<float> read_f32(const std::string& p, size_t n) {
     return v;
 }
 
+bool file_exists(const std::string& p) {
+    std::ifstream f(p);
+    return (bool)f;
+}
+
+/// 没有 python 记录的 AST 噪声时自行生成（LCG + Box-Muller）。
+float host_randn(unsigned long long& st) {
+    auto u01 = [&]() {
+        st = st * 6364136223846793005ull + 1442695040888963407ull;
+        return (float)((st >> 11) * (1.0 / 9007199254740992.0));
+    };
+    const float u1 = std::fmax(u01(), 1e-7f);
+    const float u2 = u01();
+    return std::sqrt(-2.f * std::log(u1)) * std::cos(6.2831853f * u2);
+}
+
 std::vector<int> read_i32(const std::string& p, size_t n) {
     std::vector<int> v(n);
     std::ifstream f(p, std::ios::binary);
@@ -72,20 +88,31 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
     auto h_rots = read_f32(dir + "/init_rotations.bin", (size_t)n0 * 4);
     auto h_dens = read_f32(dir + "/init_density.bin", (size_t)n0);
     auto order = read_i32(dir + "/order.bin", (size_t)N);
-    auto gt_all = read_f32(dir + "/gt.bin", (size_t)N * npx);
+    const int ncam_gt = pkg.n_train_cams > 0 ? pkg.n_train_cams
+                                            : (int)pkg.cameras.size();
+    auto gt_cams = read_f32(dir + "/gt_cams.bin", (size_t)ncam_gt * npx);
     // depth_conc 的每步采样下标（python 侧预生成，逐位回放）
     // AST 的时间抖动标量（python 侧记录的 randn，逐位回放）
     std::vector<float> ast_noise;
     if (pkg.use_ast) {
-        ast_noise = read_f32(dir + "/ast_noise.bin", (size_t)N);
-        std::printf("AST: 抖动强度 lin(1)=%.4g  L=%d\n",
-                    0.1f, pkg.train_set_length);
+        if (file_exists(dir + "/ast_noise.bin")) {
+            ast_noise = read_f32(dir + "/ast_noise.bin", (size_t)N);
+            std::printf("AST: 使用 python 记录的抖动标量, L=%d\n",
+                        pkg.train_set_length);
+        } else {
+            std::printf("AST: 无记录文件，自行生成, L=%d\n", pkg.train_set_length);
+        }
     }
     std::vector<int> perms;
     const int dm = std::min(pkg.depth_conc_sample, n0);
     if (pkg.w_depth_conc > 0.f && dm > 0) {
-        perms = read_i32(dir + "/depth_perms.bin", (size_t)N * (size_t)dm);
+        if (file_exists(dir + "/depth_perms.bin")) {
+            perms = read_i32(dir + "/depth_perms.bin", (size_t)N * (size_t)dm);
+        } else {
+            std::printf("depth_conc: 无记录文件，每步自行采样\n");
+        }
     }
+    std::vector<int> perm_buf((size_t)std::max(dm, 1));
     std::printf("depth: w_scale=%.3f w_conc=%.3f tau=%.3f sample=%d k=%d\n",
                 pkg.w_depth_scale, pkg.w_depth_conc, pkg.depth_scale_tau, dm,
                 pkg.depth_conc_k);
@@ -152,13 +179,18 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         const int n = st.n;
 
         // 1) AST 自适应时间抖动（python：time/phase 都加同一个标量噪声）
+        static unsigned long long rng_state = 0x243F6A8885A308D3ull;
         float t_q = (float)cam.time, p_q = (float)cam.phase;
         if (pkg.use_ast && (size_t)(step - 1) < ast_noise.size()) {
             const float frac = std::min(1.f, (float)step / pkg.smooth_term_max_steps);
             const float lin = 0.1f * (1.f - frac) + 1e-15f * frac;
             const int L = pkg.train_set_length > 0 ? pkg.train_set_length : 1;
             const float interval = 1.f / (float)((step % L) + 1);
-            const float noise = ast_noise[(size_t)(step - 1)] * interval * lin;
+            const float rnd = (!ast_noise.empty() &&
+                              (size_t)(step - 1) < ast_noise.size())
+                                  ? ast_noise[(size_t)(step - 1)]
+                                  : host_randn(rng_state);
+            const float noise = rnd * interval * lin;
             t_q += noise;
             p_q += noise;
             const float ast_noise_val = noise;
@@ -225,7 +257,9 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         GpuBuffer log_i = render_log_i_cached(ra, cache);
 
         // 4) 损失
-        d_gt.upload(gt_all.data() + (size_t)(step - 1) * npx, npx);
+        // order[step-1] 是数据集下标 = GT 表下标
+        const int gt_idx = order[(size_t)step - 1];
+        d_gt.upload(gt_cams.data() + (size_t)gt_idx * npx, npx);
         ImageLossArgs la{};
         la.log_i = log_i.data();
         la.gt = d_gt.data();
@@ -282,7 +316,7 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
                 want_grad ? st.g_rotations.data() : nullptr,
                 want_grad ? st.g_density.data() : nullptr);
         }
-        if (pkg.w_depth_conc > 0.f && !perms.empty()) {
+        if (pkg.w_depth_conc > 0.f) {
             const float ramp = pkg.depth_conc_ramp_steps > 0
                                    ? std::min(1.f, (float)step /
                                                        (float)pkg.depth_conc_ramp_steps)
@@ -295,8 +329,15 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
             dca.density = act_d.data();
             dca.R9 = R9;
             dca.T3 = T3;
-            dca.perm = perms.data() + (size_t)(step - 1) * (size_t)dm;
-            dca.m = dm;
+            if (!perms.empty()) {
+                dca.perm = perms.data() + (size_t)(step - 1) * (size_t)dm;
+                dca.m = std::min(dm, st.n);
+            } else {
+                const int mm = std::min(pkg.depth_conc_sample, st.n);
+                make_perm(st.n, mm, perm_buf.data());
+                dca.perm = perm_buf.data();
+                dca.m = mm;
+            }
             dca.k = pkg.depth_conc_k;
             dca.clamp = pkg.depth_conc_clamp;
             dca.ramp = ramp;

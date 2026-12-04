@@ -23,6 +23,7 @@ struct TrainPackage {
     int n_steps = 0;
     int n_gauss_init = 0;
     int width = 0, height = 0;
+    int n_train_cams = 0;   ///< GT 按相机存，共多少张
     bool flow_multiplicative = false;
     bool enable_flow = false;
     float camera_extent = 1.f;
