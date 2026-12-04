@@ -30,7 +30,8 @@ struct DepthScaleArgs {
 /// 返回 loss 值（host），梯度**累加**到给的四个缓冲（可为 nullptr = 不要）。
 float depth_scale_loss_backward(const DepthScaleArgs& a, float* g_means,
                                 float* g_scales, float* g_rotations,
-                                float* g_density, cudaStream_t stream = nullptr);
+                                float* g_density, cudaStream_t stream = nullptr,
+                                float* sigma_out = nullptr);
 
 struct DepthConcArgs {
     const float* means = nullptr;      ///< (n,3)

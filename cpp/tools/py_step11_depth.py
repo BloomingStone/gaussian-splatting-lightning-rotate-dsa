@@ -65,10 +65,38 @@ def main() -> int:
         def get_rotations(self_): return rots
         def get_density(self_): return dens
 
-    ls, lc = il._depth_regularizers(Shim(), cam.to(tr.device), a.step, cfg.loss,
+    # 注意返回顺序是 (depth_conc_loss, depth_scale_loss)
+    lc, ls = il._depth_regularizers(Shim(), cam.to(tr.device), a.step, cfg.loss,
                                     tr.device)
     total = cfg.loss.w_depth_scale * ls + cfg.loss.w_depth_conc * lc
     total.backward()
+
+    # ---- depth_scale 的中间量（逐项对拍用）----
+    with torch.no_grad():
+        from xray_gs.core.gaussians import build_rotation
+        import torch.nn.functional as F
+        campos = cam.to(tr.device).camera_center
+        v = means.detach() - campos
+        v = v / v.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        Rg = build_rotation(rots.detach())
+        Rtv = torch.einsum("nd,nde->ne", v, Rg)
+        sigma = (scales.detach() * Rtv).norm(dim=-1)
+        act = (sigma > cfg.loss.depth_scale_tau).float()
+        print(f"  sigma: mean={sigma.mean():.6f} max={sigma.max():.6f} "
+              f"active={int(act.sum())}/{len(act)}")
+        manual = (dens.detach().squeeze(-1) *
+                  torch.relu(sigma - cfg.loss.depth_scale_tau)).mean()
+        print(f"  manual mean(density*relu) = {float(manual):.8f}   "
+              f"_depth_regularizers 给的是 {float(ls):.8f}   "
+              f"density: mean={float(dens.mean()):.6f} shape={tuple(dens.shape)}")
+        np.ascontiguousarray(v.cpu().numpy(), dtype=np.float32).tofile(
+            f"{OUT}/py11_mid_v.bin")
+        np.ascontiguousarray(Rtv.cpu().numpy(), dtype=np.float32).tofile(
+            f"{OUT}/py11_mid_Rtv.bin")
+        np.ascontiguousarray(sigma.cpu().numpy(), dtype=np.float32).tofile(
+            f"{OUT}/py11_mid_sigma.bin")
+        np.ascontiguousarray(act.cpu().numpy(), dtype=np.float32).tofile(
+            f"{OUT}/py11_mid_act.bin")
 
     print(f"n={n} m={m}  depth_scale={float(ls):.8f}  depth_conc={float(lc):.8f}")
 
@@ -81,7 +109,8 @@ def main() -> int:
     dump("in_density", dens.detach().cpu().numpy().ravel())
     dump("in_R", cam.R.detach().cpu().numpy().astype(np.float32).ravel())
     dump("in_T", cam.T.detach().cpu().numpy().astype(np.float32).ravel())
-    dump("in_perm", perm_np)
+    # 注意：dump() 会转成 float32，下标必须单独按 int32 写
+    perm_np.astype(np.int32).tofile(f"{OUT}/py11_in_perm.bin")
     dump("in_campos", np.asarray(cam.camera_center.detach().cpu().numpy(), dtype=np.float32).ravel())
 
     dump("out_loss", np.array([float(ls), float(lc)], dtype=np.float32))

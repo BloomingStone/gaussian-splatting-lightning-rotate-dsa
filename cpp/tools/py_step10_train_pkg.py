@@ -60,8 +60,7 @@ def main() -> int:
     ap.add_argument("--config", default="configs/xray_gs/stage1.yaml")
     ap.add_argument("--steps", type=int, default=800)
     ap.add_argument("--out", default="/tmp/cpp_train")
-    ap.add_argument("--keep-depth", action="store_true",
-                    help="保留 depth 正则（C++ 侧暂未实现，对比会不一致）")
+    ap.add_argument("--no-depth", action="store_true", help="关掉 depth 正则")
     ap.add_argument("--keep-ast", action="store_true", help="保留 AST 抖动")
     ap.add_argument("--init-from", default=None,
                     help="从 checkpoint 续训（推荐：这样两边从同一个非平凡状态出发，"
@@ -73,7 +72,7 @@ def main() -> int:
     os.makedirs(args.out, exist_ok=True)
     cfg = load_config(args.config)
     cfg.max_steps = args.steps
-    if not args.keep_depth:
+    if args.no_depth:
         cfg.loss.w_depth_conc = 0.0
         cfg.loss.w_depth_scale = 0.0
     if not args.keep_ast:
@@ -114,6 +113,21 @@ def main() -> int:
     cams = [cam_to_json(c) for c in train_set.cameras]
     H = int(cams[0]["height"])
     W = int(cams[0]["width"])
+
+    # ---- depth_conc 采样下标：**记录** python 实际使用的下标（C++ 回放）----
+    # 不能用「预生成再投喂」的方式：prune 后 n 会变小，python 每步用当前的 n
+    # 重新 randperm，所以必须在运行时把真正用到的下标记下来。
+    import xray_gs.losses.image_loss as _il
+    _orig_randperm = _il.torch.randperm
+    _rec_perms: list[np.ndarray] = []
+
+    def _perm_record(nn, **kw):
+        out = _orig_randperm(nn, **kw)
+        _rec_perms.append(
+            out[:cfg.loss.depth_conc_sample].detach().cpu().numpy().astype(np.int32))
+        return out
+
+    _il.torch.randperm = _perm_record
 
     # ---- 逐步骤训练并记录 ----
     losses = np.zeros((cfg.max_steps, 3), dtype=np.float32)
@@ -159,6 +173,13 @@ def main() -> int:
     trainer_mod.compute_loss = orig_compute
 
     gt.tofile(os.path.join(args.out, "gt.bin"))
+    _il.torch.randperm = _orig_randperm
+    dm_ = min(cfg.loss.depth_conc_sample, n)
+    perms_np = np.zeros((cfg.max_steps, dm_), dtype=np.int32)
+    for k, pm in enumerate(_rec_perms[:cfg.max_steps]):
+        perms_np[k, :min(dm_, len(pm))] = pm[:dm_]
+    print(f"depth_conc 采样记录: {len(_rec_perms)} 步 x {dm_}")
+    perms_np.tofile(os.path.join(args.out, "depth_perms.bin"))
     order.tofile(os.path.join(args.out, "order.bin"))
     losses.tofile(os.path.join(args.out, "py_loss.bin"))
 
@@ -187,6 +208,15 @@ def main() -> int:
             "w_flow_temporal_smooth": cfg.loss.w_flow_temporal_smooth,
             "w_depth_conc": cfg.loss.w_depth_conc,
             "w_depth_scale": cfg.loss.w_depth_scale,
+        },
+        "depth": {
+            "w_conc": cfg.loss.w_depth_conc,
+            "w_scale": cfg.loss.w_depth_scale,
+            "scale_tau": cfg.loss.depth_scale_tau,
+            "conc_sample": cfg.loss.depth_conc_sample,
+            "conc_k": cfg.loss.depth_conc_k,
+            "conc_clamp": cfg.loss.depth_conc_clamp,
+            "conc_ramp_steps": cfg.loss.depth_conc_ramp_steps,
         },
         "gaussian_opt": {
             "means_lr_init": cfg.gaussian_opt.means_lr_init,

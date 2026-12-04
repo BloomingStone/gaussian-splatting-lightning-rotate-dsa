@@ -37,6 +37,13 @@ struct TrainPackage {
     bool diff_is_l2 = false;
     float w_d_density = 0.f;
 
+    // 沿射线深度正则
+    float w_depth_conc = 0.f, w_depth_scale = 0.f;
+    float depth_scale_tau = 2.f;
+    int depth_conc_sample = 1024, depth_conc_k = 4;
+    float depth_conc_clamp = 5.f;
+    int depth_conc_ramp_steps = 2000;
+
     // 高斯优化器
     float means_lr_init = 1e-5f, means_lr_final = 1.6e-6f;
     float density_lr = 0.02f, scales_lr = 0.005f, rotations_lr = 0.001f;

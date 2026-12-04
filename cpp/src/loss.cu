@@ -144,7 +144,10 @@ ImageLossResult image_loss(const ImageLossArgs& a, cudaStream_t stream) {
 
     GpuBuffer gray(n), dsum(2);
     r.d_log_i.reset(n);
-    XGS_CUDA_CHECK(cudaMemsetAsync(dsum.data(), 0, sizeof(float), stream));
+    // dsum 是 8 字节的 double 累加器：必须清 sizeof(double)。
+    // 只清 4 字节时高半部分是 cudaMalloc 的残留垃圾，atomicAdd(double*) 会读它，
+    // 表现为 loss 突然变成 1e14 量级（densify 频繁分配释放后才稳定复现）。
+    XGS_CUDA_CHECK(cudaMemsetAsync(dsum.data(), 0, sizeof(double), stream));
 
     // ---- 1) gray + L1/L2 ----
     gray_kernel<<<(n + kT - 1) / kT, kT, 0, stream>>>(
@@ -175,7 +178,7 @@ ImageLossResult image_loss(const ImageLossArgs& a, cudaStream_t stream) {
                                                             cy2.data());
 
         GpuBuffer mu1(n), s1(n), s12(n), gmu1(n), gs1(n), gs12(n), ssum(2);
-        XGS_CUDA_CHECK(cudaMemsetAsync(ssum.data(), 0, sizeof(float), stream));
+        XGS_CUDA_CHECK(cudaMemsetAsync(ssum.data(), 0, sizeof(double), stream));
         ssim_stats<<<(n + kT - 1) / kT, kT, 0, stream>>>(
             n, cx.data(), cx2.data(), cxy.data(), cy.data(), cy2.data(), mu1.data(),
             s1.data(), s12.data(), gmu1.data(), gs1.data(), gs12.data(), a.w_ssim,

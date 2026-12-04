@@ -34,6 +34,17 @@ TrainPackage load_train_package(const std::string& dir) {
     p.diff_is_l2 = L.at("rgb_diff_loss").get<std::string>() == "l2";
     p.w_d_density = L.at("w_d_density").get<float>();
 
+    if (J.contains("depth")) {
+        const auto& Dp = J.at("depth");
+        p.w_depth_conc = Dp.at("w_conc").get<float>();
+        p.w_depth_scale = Dp.at("w_scale").get<float>();
+        p.depth_scale_tau = Dp.at("scale_tau").get<float>();
+        p.depth_conc_sample = Dp.at("conc_sample").get<int>();
+        p.depth_conc_k = Dp.at("conc_k").get<int>();
+        p.depth_conc_clamp = Dp.at("conc_clamp").get<float>();
+        p.depth_conc_ramp_steps = Dp.at("conc_ramp_steps").get<int>();
+    }
+
     const auto& G = J.at("gaussian_opt");
     p.means_lr_init = G.at("means_lr_init").get<float>();
     p.means_lr_final = G.at("means_lr_final").get<float>();

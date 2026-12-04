@@ -93,7 +93,8 @@ __global__ void depth_scale_fwd_bwd(int n, const float* __restrict__ means,
                                     float* __restrict__ g_scales,
                                     float* __restrict__ g_rots,
                                     float* __restrict__ g_density,
-                                    float* __restrict__ loss_out) {
+                                    float* __restrict__ loss_out,
+                                    float* __restrict__ sigma_out) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float3 mu = reinterpret_cast<const float3*>(means)[i];
@@ -117,6 +118,7 @@ __global__ void depth_scale_fwd_bwd(int n, const float* __restrict__ means,
     const float sigma = nrm;
     const float r = sigma - tau;
     const float relu = r > 0.f ? r : 0.f;
+    if (sigma_out) sigma_out[i] = sigma;
     const float den = density[i];
     // loss 是 mean(...)，所以除 n
     const float contrib = weight * den * relu / (float)n;
@@ -207,6 +209,7 @@ __global__ void depth_conc_fwd_bwd(int n, int m, int k, float clamp,
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= m) return;
     const int i = perm[t];
+    if (i < 0 || i >= n) return;   // 防御：perm 里出现越界下标时直接跳过
     const float3 mu = reinterpret_cast<const float3*>(means)[i];
     // p_cam = R * mu + T（R 为 3x3 行主序）
     const float pc0 = R9[0] * mu.x + R9[1] * mu.y + R9[2] * mu.z + T3[0];
@@ -285,14 +288,16 @@ __global__ void depth_conc_fwd_bwd(int n, int m, int k, float clamp,
 
 float depth_scale_loss_backward(const DepthScaleArgs& a, float* g_means,
                                 float* g_scales, float* g_rotations,
-                                float* g_density, cudaStream_t stream) {
+                                float* g_density, cudaStream_t stream,
+                                float* sigma_out) {
     if (a.n <= 0) return 0.f;
     GpuBuffer d_campos(3), d_loss(1);
     d_campos.upload(a.campos, 3);
     XGS_CUDA_CHECK(cudaMemsetAsync(d_loss.data(), 0, sizeof(float), stream));
     depth_scale_fwd_bwd<<<(a.n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
         a.n, a.means, a.scales, a.rotations, a.density, d_campos.data(), a.tau,
-        a.weight, g_means, g_scales, g_rotations, g_density, d_loss.data());
+        a.weight, g_means, g_scales, g_rotations, g_density, d_loss.data(),
+        sigma_out);
     XGS_CUDA_CHECK(cudaGetLastError());
     float h = 0.f;
     XGS_CUDA_CHECK(cudaMemcpyAsync(&h, d_loss.data(), sizeof(float),

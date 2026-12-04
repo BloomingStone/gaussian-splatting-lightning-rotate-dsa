@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 
 #include "xray_gs/deform.h"
+#include "xray_gs/depth_reg.h"
 #include "xray_gs/densify.h"
 #include "xray_gs/gaussians.h"
 #include "xray_gs/gpu.h"
@@ -72,6 +73,15 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
     auto h_dens = read_f32(dir + "/init_density.bin", (size_t)n0);
     auto order = read_i32(dir + "/order.bin", (size_t)N);
     auto gt_all = read_f32(dir + "/gt.bin", (size_t)N * npx);
+    // depth_conc 的每步采样下标（python 侧预生成，逐位回放）
+    std::vector<int> perms;
+    const int dm = std::min(pkg.depth_conc_sample, n0);
+    if (pkg.w_depth_conc > 0.f && dm > 0) {
+        perms = read_i32(dir + "/depth_perms.bin", (size_t)N * (size_t)dm);
+    }
+    std::printf("depth: w_scale=%.3f w_conc=%.3f tau=%.3f sample=%d k=%d\n",
+                pkg.w_depth_scale, pkg.w_depth_conc, pkg.depth_scale_tau, dm,
+                pkg.depth_conc_k);
 
     // ---- 形变场（权重来自 model.json / tensors.bin）----
     std::ifstream mf(dir + "/model.json");
@@ -215,9 +225,52 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         ba.flow_multiplicative = pkg.flow_multiplicative;
         ApplyDeformGrads ag = apply_deform_backward(ba);
 
-        // apply_deform_backward 给的是「激活空间」的梯度，链式回传到 raw
+        // 渲染路径的梯度（激活空间）
         st.set_grads(ag.d_means.data(), ag.d_scales.data(), ag.d_rotations.data(),
                      ag.d_density.data());
+
+        // 沿射线深度正则（同样是激活空间，累加到同一组梯度缓冲）
+        float depth_ls = 0.f, depth_lc = 0.f;
+        if (pkg.w_depth_scale > 0.f) {
+            DepthScaleArgs dsa{};
+            // 和 python 一致：depth 正则吃的是**激活后**的 scale/rotation/density
+            dsa.means = st.means.data();
+            dsa.scales = act_s.data();
+            dsa.rotations = act_r.data();
+            dsa.density = act_d.data();
+            for (int c = 0; c < 3; ++c) dsa.campos[c] = (float)cam.camera_center[c];
+            dsa.tau = pkg.depth_scale_tau;
+            dsa.weight = pkg.w_depth_scale;
+            dsa.n = st.n;
+            depth_ls = depth_scale_loss_backward(dsa, st.g_means.data(),
+                                                 st.g_scales.data(),
+                                                 st.g_rotations.data(),
+                                                 st.g_density.data());
+        }
+        if (pkg.w_depth_conc > 0.f && !perms.empty()) {
+            const float ramp = pkg.depth_conc_ramp_steps > 0
+                                   ? std::min(1.f, (float)step /
+                                                       (float)pkg.depth_conc_ramp_steps)
+                                   : 1.f;
+            float R9[9], T3[3];
+            for (int i = 0; i < 9; ++i) R9[i] = (float)cam.R[i];
+            for (int i = 0; i < 3; ++i) T3[i] = (float)cam.T[i];
+            DepthConcArgs dca{};
+            dca.means = st.means.data();
+            dca.density = act_d.data();
+            dca.R9 = R9;
+            dca.T3 = T3;
+            dca.perm = perms.data() + (size_t)(step - 1) * (size_t)dm;
+            dca.m = dm;
+            dca.k = pkg.depth_conc_k;
+            dca.clamp = pkg.depth_conc_clamp;
+            dca.ramp = ramp;
+            dca.weight = pkg.w_depth_conc;
+            dca.n = st.n;
+            depth_lc = depth_conc_loss_backward(dca, st.g_means.data());
+        }
+
+        // 所有激活空间的梯度都累加完，再统一链式回传到 raw
         st.chain_activation_backward();
 
         // 没有 flow 时 python 的 `d_density` 是 torch.full(常量)，不参与计算图，
@@ -278,11 +331,32 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         }
 
         TrainStepLog e;
-        e.loss = lr.loss;
+        // 与 python 的 total 一致：图像损失 + 两项深度正则
+        e.loss = lr.loss + depth_ls + depth_lc;
         e.gray = lr.gray;
         e.ssim = lr.ssim_metric;
         e.n_gauss = st.n;
         log.push_back(e);
+        const bool near_densify =
+            std::getenv("XGS_TRACE") && step >= 596 && step <= 615;
+        if (near_densify) {
+            auto amax = [](GpuBuffer& b) {
+                if (!b.size()) return 0.f;
+                std::vector<float> h(b.size());
+                b.download(h.data(), h.size());
+                float m = 0.f;
+                for (float x : h) {
+                    if (std::isnan(x)) return 3.4e38f;
+                    m = std::fmax(m, std::fabs(x));
+                }
+                return m;
+            };
+            std::printf("    [trace] step=%d gray=%.6g dls=%.4g dlc=%.4g n=%d "
+                        "|max means|=%.4g |g_means|=%.4g |max scales|=%.4g\n",
+                        step, lr.gray, depth_ls, depth_lc, st.n,
+                        amax(st.means), amax(st.g_means), amax(st.scales));
+            std::fflush(stdout);
+        }
         if (verbose && (step % 100 == 0 || step <= 5)) {
             std::printf("  [%d] loss=%.6f gray=%.6f ssim=%.6f n_gauss=%d\n", step,
                         e.loss, e.gray, e.ssim, e.n_gauss);

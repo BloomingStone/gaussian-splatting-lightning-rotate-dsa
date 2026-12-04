@@ -312,8 +312,52 @@ python 的 `deforms.d_density = d_density * alpha` 是 autograd 节点，反向�
 （对照 python `named_parameters()` 可见 `combine_mlp.*`、`density_warp.0` 的
 `grad is None`）。C++ 必须显式把 `g_ddens` 清零，否则会污染共享的 `embed_fn`。
 
+## 沿射线深度正则（Step 11，已接入训练）
+
+`verify_depth` 对拍（n=17624，单个相机）：
+
+| 项目 | 结果 |
+|---|---|
+| depth_scale loss | 0.00236358 vs 0.00236357（rel 4e-6） |
+| depth_conc loss | 0.00169320 vs 0.00169320（rel 3.4e-7） |
+| g_means / g_scales | relL2 1.4e-7 / 1.6e-7 |
+| g_rotations / g_density | relL2 3.0e-7 / 1.3e-7 |
+
+接入训练后（800 步，含 densify）：
+
+```
+corr(loss) = 0.9827   中位相对误差 1.67%   mean 2.78%
+densify 后高斯数 15884 vs Python 15886
+```
+
+对比：不加 depth 时 corr 只有 0.855、median 4.8% —— 加上后贴得明显更紧，
+侧面印证 depth 梯度的实现是对的（如果梯度错了会系统性偏离）。
+
+### 四个坑
+
+**1. `_depth_regularizers` 返回顺序是 `(depth_conc_loss, depth_scale_loss)`。**
+按 `(ls, lc)` 解包会让 C++ 一直拿错参照，表现为「差 1.396 倍」——
+而 1.396 恰好等于 `n/active`（`Σd·relu/n ÷ Σd·relu/n_active`），差点被误导成
+归一化写错。
+
+**2. golden 的 `dump()` 统一转 float32，把 int32 下标写成了浮点。**
+`perm` 读回来是 `[1094713344, 1183426560]`（= 12.0f / 16.0f 的位模式），
+直接导致 kernel 野指针。下标必须单独按 int32 写。
+
+**3. `depth_conc` 的采样下标必须在运行时**记录**而不是预先投喂。**
+`torch.randperm(n)` 用的是**当前**的 n，densify 后 n 会变小；预生成的
+{0..n0-1} 下标里会有大量越界值。
+
+**4. `atomicAdd(double*)` 的累加器必须清 `sizeof(double)` 字节。**
+`GpuBuffer dsum(2)` 是 8 字节，但 memset 只清了 `sizeof(float)` 4 字节，
+高 4 字节保留 cudaMalloc 的残留垃圾。densify 频繁分配释放后拿到非零内存，
+loss 直接变成 1e14 量级（`dsum` 与 `ssum` 各一处）。
+**这一类「CUDA 缓冲不要假设是零」的坑一共踩了三次**
+（`optim_to_render_backward` 输出、`dsum`、`ssum`），值得记牢。
+
+**5. depth 正则吃的是激活后的 scale/rotation/density**（和渲染路径一致），
+不能传 raw 参数。
+
 ### 尚未实现
-- depth 正则 (`w_depth_conc` / `w_depth_scale`)：stage1 配置里权重非 0（0.212/1.851），
-  对拍时两边都置 0
 - flow gate / flow 空间·时间平滑（`enable_flow=false` 时全为 0）
 - 自适应时间抖动 AST（对拍时关闭）

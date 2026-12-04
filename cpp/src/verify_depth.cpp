@@ -1,6 +1,7 @@
 // Step 11 自检：沿射线深度正则（depth_scale / depth_conc）的损失与梯度。
 //
 // golden 由 cpp/tools/py_step11_depth.py 生成到 /tmp/py11_*
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -97,9 +98,34 @@ int main(int argc, char** argv) {
     da.tau = tau;
     da.weight = w_scale;   // 未加权值用于对比 loss，梯度按权重累加
     da.n = n;
+    GpuBuffer d_sigma((size_t)n);
+    XGS_CUDA_CHECK(cudaMemset(d_sigma.data(), 0, d_sigma.size() * 4));
     const float ls = depth_scale_loss_backward(da, g_means.data(), g_scales.data(),
-                                               g_rots.data(), g_dens.data()) /
+                                               g_rots.data(), g_dens.data(), nullptr,
+                                               d_sigma.data()) /
                      w_scale;
+    {
+        std::vector<float> hs(n);
+        d_sigma.download(hs.data(), n);
+        auto ref_sigma = load_f32("/tmp/py11_mid_sigma.bin", (size_t)n);
+        auto ref_act = load_f32("/tmp/py11_mid_act.bin", (size_t)n);
+        int act = 0, same_act = 0;
+        double num = 0, den = 0;
+        for (int i = 0; i < n; ++i) {
+            const bool a = hs[i] > tau, b = ref_act[i] > 0.5f;
+            act += a ? 1 : 0;
+            same_act += (a == b) ? 1 : 0;
+            const double d = (double)hs[i] - (double)ref_sigma[i];
+            num += d * d;
+            den += (double)ref_sigma[i] * (double)ref_sigma[i];
+        }
+        std::printf("sigma: C++ active=%d  PY active=%d  一致=%d/%d  relL2=%.3e\n", act,
+                    (int)std::count(ref_act.begin(), ref_act.end(), 1.0f), same_act, n,
+                    std::sqrt(num / den));
+        std::printf("       C++ sigma mean=%.6f  PY mean=%.6f\n",
+                    [&] { double s = 0; for (float x : hs) s += x; return s / n; }(),
+                    [&] { double s = 0; for (float x : ref_sigma) s += x; return s / n; }());
+    }
     std::printf("depth_scale: C++=%.8f  PY=%.8f  rel=%.3e\n", ls, ref_loss[0],
                 std::fabs(ls - ref_loss[0]) / std::fmax(1e-12, std::fabs(ref_loss[0])));
 
@@ -107,6 +133,11 @@ int main(int argc, char** argv) {
     std::ifstream pf("/tmp/py11_in_perm.bin", std::ios::binary | std::ios::ate);
     const int m = (int)(pf.tellg() / 4);
     auto hperm = load_i32("/tmp/py11_in_perm.bin", (size_t)m);
+    {
+        int lo = hperm[0], hi = hperm[0];
+        for (int x : hperm) { lo = std::min(lo, x); hi = std::max(hi, x); }
+        std::printf("perm: m=%d  [%d, %d]  n=%d\n", m, lo, hi, n);
+    }
     DepthConcArgs ca{};
     ca.means = d_means.data();
     ca.density = d_dens.data();
