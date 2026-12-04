@@ -129,6 +129,18 @@ def main() -> int:
 
     _il.torch.randperm = _perm_record
 
+    # ---- AST 的时间抖动标量：记录 python 实际用的 randn（C++ 回放）----
+    _rec_ast: list[float] = []
+    if cfg.deform_opt.enable_ast:
+        _orig_randn = trainer_mod.torch.randn
+
+        def _randn_record(*aa, **kk):
+            out = _orig_randn(*aa, **kk)
+            _rec_ast.append(float(out.reshape(-1)[0]))
+            return out
+
+        trainer_mod.torch.randn = _randn_record
+
     # ---- 逐步骤训练并记录 ----
     losses = np.zeros((cfg.max_steps, 3), dtype=np.float32)
     order = np.zeros(cfg.max_steps, dtype=np.int32)
@@ -162,7 +174,7 @@ def main() -> int:
             order[step - 1] = i
             gt[step - 1] = img.gt_image[0].detach().cpu().numpy()
             tr.global_step = step
-            tr._train_step(step, item, False, ramp_steps, warm_up)
+            tr._train_step(step, item, cfg.deform_opt.enable_ast, ramp_steps, warm_up)
             c = holder["cur"]
             losses[step - 1] = (c["loss"], c["gray"], c["ssim"])
             if step % 100 == 0 or step == 1:
@@ -174,6 +186,12 @@ def main() -> int:
 
     gt.tofile(os.path.join(args.out, "gt.bin"))
     _il.torch.randperm = _orig_randperm
+    if cfg.deform_opt.enable_ast:
+        trainer_mod.torch.randn = _orig_randn
+    ast_np = np.zeros(cfg.max_steps, dtype=np.float32)
+    ast_np[:len(_rec_ast)] = np.asarray(_rec_ast[:cfg.max_steps], dtype=np.float32)
+    ast_np.tofile(os.path.join(args.out, "ast_noise.bin"))
+    print(f"AST 抖动记录: {len(_rec_ast)} 步")
     dm_ = min(cfg.loss.depth_conc_sample, n)
     perms_np = np.zeros((cfg.max_steps, dm_), dtype=np.int32)
     for k, pm in enumerate(_rec_perms[:cfg.max_steps]):
@@ -188,6 +206,7 @@ def main() -> int:
         "format": "xray-gs-train/1",
         "n_steps": int(cfg.max_steps),
         "n_gauss_init": int(n),
+        "train_set_length": len(tr.train_loader.dataset),
         "width": W,
         "height": H,
         "flow_multiplicative": bool(cfg.deform.flow_multiplicative),

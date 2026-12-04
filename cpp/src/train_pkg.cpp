@@ -25,6 +25,9 @@ TrainPackage load_train_package(const std::string& dir) {
     p.prune_extent = J.at("prune_extent").get<float>();
     p.smooth_term_max_steps = J.at("smooth_term_max_steps").get<float>();
     p.ramp_steps = J.at("ramp_steps").get<int>();
+    if (J.contains("train_set_length")) {
+        p.train_set_length = J.at("train_set_length").get<int>();
+    }
     p.warm_up = J.at("warm_up").get<int>();
     p.use_ast = J.at("use_ast").get<bool>();
 

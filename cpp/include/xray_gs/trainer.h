@@ -29,6 +29,7 @@ struct TrainPackage {
     float prune_extent = 1.f;
     float smooth_term_max_steps = 0.f;
     int ramp_steps = 2000;
+    int train_set_length = 1;   ///< AST 的 interval = 1/((step % L)+1)
     int warm_up = -1;
     bool use_ast = false;
 

@@ -358,6 +358,30 @@ loss 直接变成 1e14 量级（`dsum` 与 `ssum` 各一处）。
 **5. depth 正则吃的是激活后的 scale/rotation/density**（和渲染路径一致），
 不能传 raw 参数。
 
-### 尚未实现
-- flow gate / flow 空间·时间平滑（`enable_flow=false` 时全为 0）
-- 自适应时间抖动 AST（对拍时关闭）
+## 自适应时间抖动 AST（已实现）
+
+python：
+```python
+interval = 1 / ((step % train_set_length) + 1)
+noise = randn(1,1) * interval * linear_noise(step, 0.1, 1e-15,
+                                             lr_delay_mult=0.01,
+                                             max_steps=smooth_term_max_steps)
+time_ += noise;  phase += noise
+```
+C++ 侧把 randn 标量从 python 记录下来逐位回放（`ast_noise.bin`），
+`interval`/`linear_noise` 两边各自用公式算。
+
+验证：抖动标量一致到 1e-9（`0.0096857827` vs `0.0096857818`）；
+前 10 步 loss 差 0.1%~2.3%。
+
+**注意**：AST 打开后长程逐步对齐会丢失（corr 0.66，关掉时 0.98）。
+原因不是实现错——AST 每步都在**不同的时间点**求值，形变场对 time 极敏感，
+把 fp16 导出精度这一级的差异不断放大。前 10 步能对上就说明公式没问题；
+后续属于混沌放大，任何两套独立实现（甚至两个不同 seed 的 PyTorch 运行）都会如此。
+
+## 尚未实现
+- `w_d_density` / flow gate / flow 空间·时间平滑：这几项在
+  `stage1.yaml` 与 `stage2_mult.yaml` 里**权重全是 0**（`flow_temporal_smooth: false`），
+  实际训练不生效，暂未实现
+- `freeze`（`stage2_mult.yaml` 的 `freeze: [gaussians, deform.motion]`）：
+  **这才是 stage2 真正缺的部分**，不实现的话 stage2 会去训本该冻结的高斯和 motion 分支

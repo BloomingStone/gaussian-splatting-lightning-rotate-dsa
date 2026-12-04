@@ -74,6 +74,13 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
     auto order = read_i32(dir + "/order.bin", (size_t)N);
     auto gt_all = read_f32(dir + "/gt.bin", (size_t)N * npx);
     // depth_conc 的每步采样下标（python 侧预生成，逐位回放）
+    // AST 的时间抖动标量（python 侧记录的 randn，逐位回放）
+    std::vector<float> ast_noise;
+    if (pkg.use_ast) {
+        ast_noise = read_f32(dir + "/ast_noise.bin", (size_t)N);
+        std::printf("AST: 抖动强度 lin(1)=%.4g  L=%d\n",
+                    0.1f, pkg.train_set_length);
+    }
     std::vector<int> perms;
     const int dm = std::min(pkg.depth_conc_sample, n0);
     if (pkg.w_depth_conc > 0.f && dm > 0) {
@@ -137,9 +144,25 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         const Camera& cam = pkg.cameras.at((size_t)order[(size_t)step - 1]);
         const int n = st.n;
 
-        // 1) 形变 + 密度 ramp
-        Deforms d = deform.forward(st.means.data(), n, (float)cam.time,
-                                   (float)cam.phase);
+        // 1) AST 自适应时间抖动（python：time/phase 都加同一个标量噪声）
+        float t_q = (float)cam.time, p_q = (float)cam.phase;
+        if (pkg.use_ast && (size_t)(step - 1) < ast_noise.size()) {
+            const float frac = std::min(1.f, (float)step / pkg.smooth_term_max_steps);
+            const float lin = 0.1f * (1.f - frac) + 1e-15f * frac;
+            const int L = pkg.train_set_length > 0 ? pkg.train_set_length : 1;
+            const float interval = 1.f / (float)((step % L) + 1);
+            const float noise = ast_noise[(size_t)(step - 1)] * interval * lin;
+            t_q += noise;
+            p_q += noise;
+            const float ast_noise_val = noise;
+            if (std::getenv("XGS_TRACE") && step <= 4) {
+                std::printf("    [ast] step=%d noise=%.10f t=%.8f p=%.8f\n", step,
+                            ast_noise_val, t_q, p_q);
+            }
+        }
+
+        // 2) 形变 + 密度 ramp
+        Deforms d = deform.forward(st.means.data(), n, t_q, p_q);
         // python 里 ramp 是一个 autograd 节点，反向要乘 alpha，不能只改前向
         const float alpha =
             pkg.ramp_steps <= 0
