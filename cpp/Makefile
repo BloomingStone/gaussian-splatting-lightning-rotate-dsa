@@ -35,13 +35,13 @@ VOXEL_SRC  := third_party/gs_voxelizer/optim_to_render.cu \
               third_party/gs_voxelizer/bin_and_sort_gaussians.cu \
               third_party/gs_voxelizer/voxelize.cu
 
-CU_SRC     := src/deform.cu src/raster.cu src/voxel.cu src/gaussians.cu \
+CU_SRC     := src/deform.cu src/raster.cu src/voxel.cu src/gaussians.cu src/loss.cu \
               $(RASTER_SRC) $(VOXEL_SRC)
 CU_OBJ     := $(patsubst %.cu,$(BUILD)/%.o,$(CU_SRC))
 
 EXPORT_DIR ?= /tmp/cpp_export
 
-.PHONY: all run run-deform run-render run-volume run-bwd s6 run-s6 clean deform render volume bwd
+.PHONY: all run run-deform run-render run-volume run-bwd s6 run-s6 s7 run-s7 clean deform render volume bwd
 all: $(BUILD)/verify_package
 
 $(BUILD):
@@ -84,6 +84,18 @@ $(BUILD)/verify_step6: src/verify_step6.cpp src/model.cpp src/camera.cpp \
                         $(BUILD)/src/gaussians.o \
                         $(patsubst %.cu,$(BUILD)/%.o,$(RASTER_SRC)) | $(BUILD)
 	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lstdc++ -o $@
+
+# ---- Step 7：图像损失 ----
+s7: $(BUILD)/verify_loss
+$(BUILD)/verify_loss: src/verify_loss.cpp src/model.cpp src/camera.cpp \
+                        $(BUILD)/src/deform.o $(BUILD)/src/raster.o \
+                        $(BUILD)/src/gaussians.o $(BUILD)/src/loss.o \
+                        $(patsubst %.cu,$(BUILD)/%.o,$(RASTER_SRC)) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lstdc++ -o $@
+
+run-s7: $(BUILD)/verify_loss
+	./$(BUILD)/verify_loss $(EXPORT_DIR)
+	./$(BUILD)/verify_loss $(EXPORT_DIR) l2
 
 run-s6: $(BUILD)/verify_step6
 	./$(BUILD)/verify_step6 $(EXPORT_DIR)

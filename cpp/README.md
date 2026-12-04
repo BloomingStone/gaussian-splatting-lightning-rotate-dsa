@@ -14,7 +14,11 @@ Python 侧 `xray_gs` 的 C++ 实现。
 | 2 | 形变场（hashgrid + 编码 + skip-MLP + 四元数） | ✅ | `./build/verify_deform` → relL2 ≤ 7e-4 |
 | 3 | 光栅化 CUDA 核（project + sort + 累积） | ✅ | `./build/verify_render` → PSNR 66.4 dB |
 | 4 | 体素化 CUDA 核（fact-gs `gs_voxelizer`） | ✅ | `./build/verify_volume` → relL2 3.8e-3 / dice 0.9986 |
-| 5 | 训练（反向 + Adam + densify） | ⬜ | — |
+| 5 | 形变场反向 + Adam | ✅ | `./build/verify_deform_bwd` → relL2 ≤ 4.1e-3 |
+| 6 | 渲染+形变联合反向 | ✅ | `./build/verify_step6` → relL2 ≤ 2.1%（两密度分支） |
+| 7 | L1/L2 + SSIM 损失及反向 | ✅ | `./build/verify_loss` → loss rel ≤ 6e-5, grad relL2 1.5e-4 |
+| 8 | densify / 密度控制器 | ⬜ | — |
+| 9 | NIfTI + CLI + exe | ⬜ | — |
 
 ## 构建
 
@@ -66,6 +70,17 @@ nvcc 在 device 端会静默算出错误结果**（不是报错、不是 NaN，�
 - glm 版本要用 **1.0.3**（`setup.py` 里 `GLM_VERSION = "1.0.3"`），
   fact-gs 的 `submodules/glm` 是 1.1.0，不要直接拿来用。
 - `--use_fast_math` 也照官方打开，保证与 python 后端逐位可比。
+
+## `--use_fast_math` 会毁掉 SSIM
+
+`gray = exp(-clamp(log_i))` 用 `expf`（`--use_fast_math` 下变成近似指令）时，
+SSIM 会偏差 5.4e-4（相对 0.055%）。原因是 `s1 = conv(x²) − mu1²` 有灾难性抵消：
+`conv(x²)` 和 `mu1²` 都在 0.25 附近，差值只有 1e-7 量级，
+`gray` 的 1e-6 相对误差被放大成 SSIM 的 1e-3。
+
+修法：**`gray` 的指数用 double**（`(float)exp(-(double)v)`），并让 SSIM 的
+`corr11` 用 double 累加、求和也用 `atomicAdd(double*)`。改完 SSIM 与 PyTorch
+一致到 1.5e-6。
 
 ## gs_voxelizer 的轴序（第二容易踩的坑）
 
