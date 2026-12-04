@@ -30,6 +30,13 @@ TrainPackage load_train_package(const std::string& dir) {
     }
     p.warm_up = J.at("warm_up").get<int>();
     p.use_ast = J.at("use_ast").get<bool>();
+    if (J.contains("freeze")) {
+        for (const auto& f : J.at("freeze")) p.freeze.push_back(f.get<std::string>());
+    }
+    // 与 python _is_frozen(freeze, "gaussians") 一致
+    for (const auto& f : p.freeze) {
+        if (f == "gaussians" || f.rfind("gaussians.", 0) == 0) p.gaussians_frozen = true;
+    }
 
     const auto& L = J.at("loss");
     p.w_gray = L.at("w_gray").get<float>();

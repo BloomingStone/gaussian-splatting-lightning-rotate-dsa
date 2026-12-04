@@ -217,6 +217,7 @@ def main() -> int:
         "ramp_steps": 2000,
         "warm_up": int(warm_up),
         "use_ast": bool(cfg.deform_opt.enable_ast),
+        "freeze": sorted(cfg.resolve_freeze()),
         "loss": {
             "w_gray": cfg.loss.w_gray,
             "w_ssim": cfg.loss.w_ssim,

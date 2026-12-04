@@ -383,5 +383,31 @@ C++ 侧把 randn 标量从 python 记录下来逐位回放（`ast_noise.bin`）�
 - `w_d_density` / flow gate / flow 空间·时间平滑：这几项在
   `stage1.yaml` 与 `stage2_mult.yaml` 里**权重全是 0**（`flow_temporal_smooth: false`），
   实际训练不生效，暂未实现
-- `freeze`（`stage2_mult.yaml` 的 `freeze: [gaussians, deform.motion]`）：
-  **这才是 stage2 真正缺的部分**，不实现的话 stage2 会去训本该冻结的高斯和 motion 分支
+## freeze 参数冻结（stage2 的 `freeze: [gaussians, deform.motion]`）
+
+规则与 python 一致：
+
+- `"gaussians"`（或 `gaussians.*`）→ 高斯全部冻结：
+  不写高斯梯度、不 chain_activation_backward、不跑高斯 Adam、**densify 关闭**
+  （除非 freeze 里显式写了 `densify.enable`）
+- `"deform.motion"` / `"deform.flow"` → 按 `FLOW_PARAM_PREFIXES` 划界：
+  flow 前缀 = `embed_t_fn.` / `combine_mlp.` / `density_warp.`（注意 `combine_mlp`
+  是 **flow** 分支，`combine_phase_mlp` 才是 motion 分支，容易搞反）
+- 注意 `adam_step` 里冻结模块虽然跳过 kernel，但动量缓冲的 **off 偏移必须无条件推进**，
+  否则后面模块的动量会整体错位
+
+验证（stage1 数据 + freeze 配置）：
+
+| 场景 | 结果 |
+|---|---|
+| `freeze: [gaussians]`，800 步 | 四个高斯张量与初始值**逐位相同**，n_gauss 不变 |
+| `freeze: [gaussians]`，前 15 步 loss | 平均差 1.67% |
+| `freeze: [gaussians, deform.motion]`，20 步 | 平均差 0.26%（无实际可训参数） |
+| 模块划分 | `freeze: [gaussians, deform.motion]` → 9/15 冻结（motion=1 flow=0） |
+
+**踩坑**：高斯冻结时不能把 depth 正则整个跳过——python 的 `compute_loss` 照常
+计算它的**数值**（只是对冻结参数没有梯度）。早期版本直接跳过，导致 loss 差 24%。
+正确做法是照常算值、梯度传 nullptr。
+
+长时间逐步对齐仍会因形变场敏感度而漂移（corr 约 0.69），但前 15 步和「无可训参数」
+场景都能对上，说明 freeze 的语义是对的。

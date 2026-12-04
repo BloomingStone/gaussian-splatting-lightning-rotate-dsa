@@ -149,6 +149,7 @@ struct TMod {
     int n_out_real = 0;        // 声明宽度
     int fwd_n = 0;
     bool fp32_out = true;
+    bool trainable = true;     // false = 被 freeze 掉，Adam 跳过
     std::string name;          // tensors_bin 里的张量名
 };
 
@@ -774,6 +775,42 @@ __global__ void adam_kernel(float* p, const float* g, float* m, float* v, int n,
 
 }  // namespace
 
+void Deform::freeze_by_names(const std::vector<std::string>& prefixes) {
+    Impl& I = *impl_;
+    bool frozen_motion = false, frozen_flow = false;
+    for (const auto& p : prefixes) {
+        if (p == "deform.motion" || p.rfind("deform.motion.", 0) == 0) {
+            frozen_motion = true;
+        }
+        if (p == "deform.flow" || p.rfind("deform.flow.", 0) == 0) {
+            frozen_flow = true;
+        }
+    }
+    if (!frozen_motion && !frozen_flow) return;
+
+    // 与 python FLOW_PARAM_PREFIXES 一致
+    static const char* kFlow[] = {"embed_t_fn.", "combine_mlp.", "density_warp."};
+    int n_frozen = 0, n_total = 0;
+    auto one = [&](TMod& t) {
+        std::string n = t.name;
+        if (n.rfind("deform.", 0) == 0) n = n.substr(7);
+        bool is_flow = false;
+        for (const char* f : kFlow) {
+            if (n.rfind(f, 0) == 0) { is_flow = true; break; }
+        }
+        t.trainable = !((is_flow && frozen_flow) || (!is_flow && frozen_motion));
+        ++n_total;
+        if (!t.trainable) ++n_frozen;
+    };
+    one(I.embed_fn); one(I.flow_out); one(I.mov_out);
+    for (auto& b : I.flow_blocks) one(b);
+    for (auto& b : I.mov_blocks) one(b);
+    one(I.w_xyz.net); one(I.w_scaling.net); one(I.w_axial.net);
+    one(I.w_density.net);
+    std::fprintf(stderr, "[deform] freeze: %d/%d 个模块被冻结（motion=%d flow=%d）\n",
+                 n_frozen, n_total, (int)frozen_motion, (int)frozen_flow);
+}
+
 void Deform::set_training(bool on) {
     impl_->training = on;
 }
@@ -864,9 +901,12 @@ void Deform::adam_step(float lr, float beta1, float beta2, float eps, int step) 
     auto run = [&](TMod& t) {
         const int n = (int)t.params_f32.size();
         if (n <= 0) return;
-        adam_kernel<<<(n + 255) / 256, 256, 0, I.stream>>>(
-            t.params_f32.data(), t.grad_f32.data(), I.adam_m.data() + off,
-            I.adam_v.data() + off, n, lr, beta1, beta2, eps, bc1, bc2);
+        if (t.trainable) {
+            adam_kernel<<<(n + 255) / 256, 256, 0, I.stream>>>(
+                t.params_f32.data(), t.grad_f32.data(), I.adam_m.data() + off,
+                I.adam_v.data() + off, n, lr, beta1, beta2, eps, bc1, bc2);
+        }
+        // 注意：off 必须无条件推进，否则冻结模块会让后面模块的动量错位
         off += (size_t)n;
     };
     run(I.embed_fn); run(I.flow_out); run(I.mov_out);

@@ -32,6 +32,10 @@ struct TrainPackage {
     int train_set_length = 1;   ///< AST 的 interval = 1/((step % L)+1)
     int warm_up = -1;
     bool use_ast = false;
+    /// 冻结前缀（如 ["gaussians", "deform.motion"]）
+    std::vector<std::string> freeze;
+    /// "gaussians" 在 freeze 里 → 不建高斯优化器、不 densify
+    bool gaussians_frozen = false;
 
     // 损失
     float w_gray = 1.f, w_ssim = 1.f;

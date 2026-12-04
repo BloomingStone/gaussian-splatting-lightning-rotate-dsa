@@ -104,6 +104,13 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
 
     Deform deform(json_text, tbin, 0);
     deform.set_training(true);
+    if (!pkg.freeze.empty()) {
+        std::string joined;
+        for (const auto& f : pkg.freeze) joined += (joined.empty() ? "" : ",") + f;
+        std::printf("freeze: [%s]  gaussians_frozen=%d\n", joined.c_str(),
+                    (int)pkg.gaussians_frozen);
+        deform.freeze_by_names(pkg.freeze);
+    }
 
     // ---- 高斯 ----
     GaussianStore st;
@@ -248,12 +255,16 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         ba.flow_multiplicative = pkg.flow_multiplicative;
         ApplyDeformGrads ag = apply_deform_backward(ba);
 
-        // 渲染路径的梯度（激活空间）
-        st.set_grads(ag.d_means.data(), ag.d_scales.data(), ag.d_rotations.data(),
-                     ag.d_density.data());
+        // 渲染路径的梯度（激活空间）。高斯冻结时不写、也不算深度正则的梯度。
+        if (!pkg.gaussians_frozen) {
+            st.set_grads(ag.d_means.data(), ag.d_scales.data(),
+                         ag.d_rotations.data(), ag.d_density.data());
+        }
 
         // 沿射线深度正则（同样是激活空间，累加到同一组梯度缓冲）
         float depth_ls = 0.f, depth_lc = 0.f;
+        // 高斯冻结时仍然要算 loss 值（python 的 compute_loss 照常算），只是不写梯度
+        const bool want_grad = !pkg.gaussians_frozen;
         if (pkg.w_depth_scale > 0.f) {
             DepthScaleArgs dsa{};
             // 和 python 一致：depth 正则吃的是**激活后**的 scale/rotation/density
@@ -265,10 +276,11 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
             dsa.tau = pkg.depth_scale_tau;
             dsa.weight = pkg.w_depth_scale;
             dsa.n = st.n;
-            depth_ls = depth_scale_loss_backward(dsa, st.g_means.data(),
-                                                 st.g_scales.data(),
-                                                 st.g_rotations.data(),
-                                                 st.g_density.data());
+            depth_ls = depth_scale_loss_backward(
+                dsa, want_grad ? st.g_means.data() : nullptr,
+                want_grad ? st.g_scales.data() : nullptr,
+                want_grad ? st.g_rotations.data() : nullptr,
+                want_grad ? st.g_density.data() : nullptr);
         }
         if (pkg.w_depth_conc > 0.f && !perms.empty()) {
             const float ramp = pkg.depth_conc_ramp_steps > 0
@@ -290,11 +302,12 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
             dca.ramp = ramp;
             dca.weight = pkg.w_depth_conc;
             dca.n = st.n;
-            depth_lc = depth_conc_loss_backward(dca, st.g_means.data());
+            depth_lc = depth_conc_loss_backward(
+                dca, want_grad ? st.g_means.data() : nullptr);
         }
 
         // 所有激活空间的梯度都累加完，再统一链式回传到 raw
-        st.chain_activation_backward();
+        if (!pkg.gaussians_frozen) st.chain_activation_backward();
 
         // 没有 flow 时 python 的 `d_density` 是 torch.full(常量)，不参与计算图，
         // 因此梯度完全不回传到形变场。这里必须把它清零，否则会污染共享的
@@ -331,7 +344,15 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         }
 
         // 6) densify（python 在 opt.step 之前）
-        if (pkg.densify.enable) {
+        //    高斯冻结时默认关闭（除非 freeze 里显式写了 densify.enable）
+        bool densify_on = pkg.densify.enable;
+        if (pkg.gaussians_frozen) {
+            densify_on = false;
+            for (const auto& f : pkg.freeze) {
+                if (f == "densify.enable") densify_on = true;
+            }
+        }
+        if (densify_on) {
             dens.update_states(rg.d_pos2d.data(), cache.radii.data(), st.n);
             dens.after_backward(st, step, N, /*d_density_mean=*/nullptr, 0,
                                 /*d_unit_noise=*/nullptr, /*out_plan=*/nullptr);
@@ -345,7 +366,10 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
             (void)s;
             const float lr_means = std::exp(std::log(pkg.means_lr_init) * (1.f - sl) +
                                             std::log(means_lr_final) * sl);
-            st.adam_step(lr_means, pkg.scales_lr, pkg.rotations_lr, pkg.density_lr);
+            if (!pkg.gaussians_frozen) {
+                st.adam_step(lr_means, pkg.scales_lr, pkg.rotations_lr,
+                             pkg.density_lr);
+            }
 
             const float frac = std::min((float)(step - 1 - warm) / (def_max_steps - warm),
                                         1.f);

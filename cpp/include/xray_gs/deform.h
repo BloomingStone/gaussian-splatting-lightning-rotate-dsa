@@ -61,6 +61,13 @@ public:
     DeformGrads backward(const float* g_dxyz, const float* g_dscaling,
                          const float* g_drot, const float* g_ddens, int n);
 
+    /// 按前缀冻结参数（对应 python `HashGridDeform.freeze_by_names`）。
+    ///
+    /// ``"deform.motion"`` → 冻结**非** flow 分支；``"deform.flow"`` → 冻结 flow 分支。
+    /// flow 分支的前缀与 python `FLOW_PARAM_PREFIXES` 一致：
+    /// ``embed_t_fn.`` / ``combine_mlp.`` / ``density_warp.``。
+    void freeze_by_names(const std::vector<std::string>& prefixes);
+
     /// 训练模式：forward 会保存反向所需的 Context / 中间量。
     void set_training(bool on);
 
