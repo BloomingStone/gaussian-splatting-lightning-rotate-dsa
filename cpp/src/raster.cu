@@ -34,6 +34,12 @@ constexpr int kThreads = N_THREADS;
 }  // namespace
 
 GpuBuffer render_log_i(const RenderArgs& a, cudaStream_t stream) {
+    RenderCache unused;
+    return render_log_i_cached(a, unused, stream);
+}
+
+GpuBuffer render_log_i_cached(const RenderArgs& a, RenderCache& cache,
+                              cudaStream_t stream) {
     if (a.n <= 0) throw std::runtime_error("render_log_i: n <= 0");
     const int n = a.n;
     const uint2 image_size = make_uint2(static_cast<unsigned>(a.width),
@@ -52,13 +58,22 @@ GpuBuffer render_log_i(const RenderArgs& a, cudaStream_t stream) {
                                    cudaMemcpyHostToDevice, stream));
 
     // --- 1) 逐高斯几何量 -------------------------------------------------
-    GpuBuffer pos2d(static_cast<size_t>(n) * 2);
-    GpuBuffer conics_mu(static_cast<size_t>(n) * 4);
-    GpuBuffer radii(n);
-    GpuBuffer num_tiles_hit(n);
-    GpuBuffer tile_min(static_cast<size_t>(n) * 2);
-    GpuBuffer tile_max(static_cast<size_t>(n) * 2);
-    GpuBuffer cum_tiles_hit(n);
+    cache.n = n; cache.h = a.height; cache.w = a.width; cache.num_tiles = num_tiles;
+    cache.valid = false;
+    GpuBuffer& pos2d = cache.pos2d;
+    GpuBuffer& conics_mu = cache.conics_mu;
+    GpuBuffer& radii = cache.radii;
+    GpuBuffer& num_tiles_hit = cache.num_tiles_hit;
+    GpuBuffer& tile_min = cache.tile_min;
+    GpuBuffer& tile_max = cache.tile_max;
+    GpuBuffer& cum_tiles_hit = cache.cum_tiles_hit;
+    pos2d.reset(static_cast<size_t>(n) * 2);
+    conics_mu.reset(static_cast<size_t>(n) * 4);
+    radii.reset(n);
+    num_tiles_hit.reset(n);
+    tile_min.reset(static_cast<size_t>(n) * 2);
+    tile_max.reset(static_cast<size_t>(n) * 2);
+    cum_tiles_hit.reset(n);
 
     optim_to_render_forward<1><<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
         n, reinterpret_cast<const float3*>(a.means),
@@ -109,14 +124,16 @@ GpuBuffer render_log_i(const RenderArgs& a, cudaStream_t stream) {
     GpuBuffer out_img(static_cast<size_t>(a.height) * a.width);
     XGS_CUDA_CHECK(cudaMemsetAsync(out_img.data(), 0, out_img.size() * sizeof(float), stream));
 
-    GpuBuffer tile_bins(static_cast<size_t>(num_tiles) * 2);
+    GpuBuffer& tile_bins = cache.tile_bins;
+    tile_bins.reset(static_cast<size_t>(num_tiles) * 2);
     XGS_CUDA_CHECK(cudaMemsetAsync(tile_bins.data(), 0, tile_bins.size() * sizeof(float), stream));
 
     if (num_intersects > 0) {
         GpuBuffer isect_ids(num_intersects);
         GpuBuffer gaussian_ids(num_intersects);
         GpuBuffer isect_ids_sorted(num_intersects);
-        GpuBuffer gaussian_ids_sorted(num_intersects);
+        GpuBuffer& gaussian_ids_sorted = cache.ids_sorted;   // 反向要用，留在 cache
+        gaussian_ids_sorted.reset(num_intersects);
 
         const int2 tile_bounds = make_int2((a.width + BLOCK_X - 1) / BLOCK_X,
                                            (a.height + BLOCK_Y - 1) / BLOCK_Y);
@@ -162,7 +179,66 @@ GpuBuffer render_log_i(const RenderArgs& a, cudaStream_t stream) {
     // 与 python 的早退分支等价，无需再启动 kernel。
 
     XGS_CUDA_CHECK(cudaStreamSynchronize(stream));
+    cache.valid = cache.ids_sorted.size() > 0;
     return out_img;
+}
+
+
+RenderGrads render_log_i_backward(const RenderArgs& a, const RenderCache& cache,
+                                  const float* dL_dlog_i, cudaStream_t stream) {
+    if (!cache.valid) throw std::runtime_error("render_log_i_backward: cache 未填充");
+    const int n = a.n;
+    const uint2 image_size = make_uint2(static_cast<unsigned>(a.width),
+                                        static_cast<unsigned>(a.height));
+    const float focal_y = a.height / (2.0f * a.tan_fovy);
+    const float focal_x = a.width / (2.0f * a.tan_fovx);
+    const dim3 tile_grid((a.width + BLOCK_X - 1) / BLOCK_X,
+                         (a.height + BLOCK_Y - 1) / BLOCK_Y, 1);
+
+    GpuBuffer d_w2c(16), d_proj(16);
+    XGS_CUDA_CHECK(cudaMemcpyAsync(d_w2c.data(), a.world_to_camera, 16 * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+    XGS_CUDA_CHECK(cudaMemcpyAsync(d_proj.data(), a.full_projection, 16 * sizeof(float),
+                                   cudaMemcpyHostToDevice, stream));
+
+    // 1) 逐像素反向 → dL/d(pos2d), dL/d(conics_mu), dL/d(intensity)
+    GpuBuffer d_pos2d((size_t)n * 2), d_conics((size_t)n * 4), d_inten(n);
+    XGS_CUDA_CHECK(cudaMemsetAsync(d_pos2d.data(), 0, d_pos2d.size() * 4, stream));
+    XGS_CUDA_CHECK(cudaMemsetAsync(d_conics.data(), 0, d_conics.size() * 4, stream));
+    XGS_CUDA_CHECK(cudaMemsetAsync(d_inten.data(), 0, d_inten.size() * 4, stream));
+    {
+        const dim3 block_dim(BLOCK_X, BLOCK_Y, 1);
+        rasterize_backward<1><<<tile_grid, block_dim, 0, stream>>>(
+            tile_grid, image_size,
+            reinterpret_cast<const int32_t*>(cache.ids_sorted.data()),
+            reinterpret_cast<const int2*>(cache.tile_bins.data()),
+            reinterpret_cast<const float2*>(cache.pos2d.data()),
+            reinterpret_cast<const float4*>(cache.conics_mu.data()), a.intensity,
+            dL_dlog_i, reinterpret_cast<float2*>(d_pos2d.data()),
+            reinterpret_cast<float4*>(d_conics.data()), d_inten.data());
+        XGS_CUDA_CHECK(cudaGetLastError());
+    }
+
+    // 2) 逐高斯反向 → dL/d(means), dL/d(scales), dL/d(rotations)
+    RenderGrads g;
+    g.n = n;
+    g.d_means.reset((size_t)n * 3);
+    g.d_scales.reset((size_t)n * 3);
+    g.d_rotations.reset((size_t)n * 4);
+    g.d_density = std::move(d_inten);
+    optim_to_render_backward<<<(n + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+        n, reinterpret_cast<const float3*>(a.means),
+        reinterpret_cast<const float3*>(a.scales),
+        reinterpret_cast<const float4*>(a.rotations), d_w2c.data(), d_proj.data(),
+        focal_x, focal_y, a.tan_fovx, a.tan_fovy, a.mode, cache.radii.data(),
+        reinterpret_cast<const float2*>(d_pos2d.data()),
+        reinterpret_cast<const float4*>(d_conics.data()),
+        reinterpret_cast<float3*>(g.d_means.data()),
+        reinterpret_cast<float3*>(g.d_scales.data()),
+        reinterpret_cast<float4*>(g.d_rotations.data()));
+    XGS_CUDA_CHECK(cudaGetLastError());
+    XGS_CUDA_CHECK(cudaStreamSynchronize(stream));
+    return g;
 }
 
 }  // namespace xgs

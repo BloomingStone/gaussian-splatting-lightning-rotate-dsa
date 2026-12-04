@@ -36,4 +36,31 @@ struct RenderArgs {
 /// 调用方负责做这一步与 HWC 重排。
 GpuBuffer render_log_i(const RenderArgs &a, cudaStream_t stream = nullptr);
 
+/// 反向所需的前向中间量（`render_log_i_cached` 填充）。
+struct RenderCache {
+    int n = 0, h = 0, w = 0, num_tiles = 0;
+    GpuBuffer pos2d, conics_mu, radii, num_tiles_hit;
+    GpuBuffer tile_min, tile_max, cum_tiles_hit;
+    GpuBuffer ids_sorted, tile_bins;
+    bool valid = false;
+};
+
+/// 前向 + 保存反向中间量。
+GpuBuffer render_log_i_cached(const RenderArgs &a, RenderCache &cache,
+                              cudaStream_t stream = nullptr);
+
+/// 光栅化反向的逐高斯梯度（对"形变后"的参数）。
+struct RenderGrads {
+    GpuBuffer d_means;      ///< (n,3)
+    GpuBuffer d_scales;     ///< (n,3)
+    GpuBuffer d_rotations;  ///< (n,4)
+    GpuBuffer d_density;    ///< (n,1)
+    int n = 0;
+};
+
+/// 反向：给定 dL/d(log_i)（H*W 个 float），返回逐高斯梯度。
+RenderGrads render_log_i_backward(const RenderArgs &a, const RenderCache &cache,
+                                  const float *dL_dlog_i,
+                                  cudaStream_t stream = nullptr);
+
 }  // namespace xgs

@@ -87,4 +87,109 @@ void log_i_to_gray(GpuBuffer& log_i, cudaStream_t stream) {
     XGS_CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
+
+// ---------------------------------------------------------------- backward
+namespace {
+
+// new_means = means + d_xyz；new_scales = scales*(1+d_scaling)
+__global__ void deform_bwd_ms(int n, const float* __restrict__ means,
+                              const float* __restrict__ scales,
+                              const float* __restrict__ density,
+                              const float* __restrict__ d_scaling,
+                              const float* __restrict__ d_density,
+                              const float* __restrict__ g_new_means,
+                              const float* __restrict__ g_new_scales,
+                              const float* __restrict__ g_new_density,
+                              int multiplicative, float* __restrict__ g_means,
+                              float* __restrict__ g_scales,
+                              float* __restrict__ g_d_dxyz,
+                              float* __restrict__ g_d_scaling,
+                              float* __restrict__ g_density,
+                              float* __restrict__ g_d_density) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const int k = i * 3 + c;
+        g_means[k] = g_new_means[k];
+        g_d_dxyz[k] = g_new_means[k];
+        // new_scales = scales * (1 + d_scaling)
+        const float s = scales[k];
+        const float gs = g_new_scales[k];
+        g_scales[k] = gs * (1.0f + d_scaling[k]);
+        g_d_scaling[k] = gs * s;
+    }
+    if (multiplicative) {
+        // new_density = density * d_density
+        g_density[i] = g_new_density[i] * d_density[i];
+        g_d_density[i] = g_new_density[i] * density[i];
+    } else {
+        // new_density = density + d_density
+        g_density[i] = g_new_density[i];
+        g_d_density[i] = g_new_density[i];
+    }
+}
+
+/// new_rot = q1 * q0（q1 = d_rotation，q0 = rotations），Hamilton，wxyz。
+__global__ void deform_bwd_quat(int n, const float* __restrict__ rot,
+                                const float* __restrict__ d_rot,
+                                const float* __restrict__ g_new_rot,
+                                float* __restrict__ g_rot,
+                                float* __restrict__ g_d_rot) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float w0 = rot[i * 4 + 0], x0 = rot[i * 4 + 1], y0 = rot[i * 4 + 2],
+                z0 = rot[i * 4 + 3];
+    const float w1 = d_rot[i * 4 + 0], x1 = d_rot[i * 4 + 1], y1 = d_rot[i * 4 + 2],
+                z1 = d_rot[i * 4 + 3];
+    const float gw = g_new_rot[i * 4 + 0], gx = g_new_rot[i * 4 + 1],
+                gy = g_new_rot[i * 4 + 2], gz = g_new_rot[i * 4 + 3];
+
+    // dL/dq0
+    g_rot[i * 4 + 0] = gw * w1 + gx * x1 + gy * y1 + gz * z1;
+    g_rot[i * 4 + 1] = -gw * x1 + gx * w1 + gy * z1 - gz * y1;
+    g_rot[i * 4 + 2] = -gw * y1 - gx * z1 + gy * w1 + gz * x1;
+    g_rot[i * 4 + 3] = -gw * z1 + gx * y1 - gy * x1 + gz * w1;
+    // dL/dq1
+    g_d_rot[i * 4 + 0] = gw * w0 + gx * x0 + gy * y0 + gz * z0;
+    g_d_rot[i * 4 + 1] = -gw * x0 + gx * w0 - gy * z0 + gz * y0;
+    g_d_rot[i * 4 + 2] = -gw * y0 + gx * z0 + gy * w0 - gz * x0;
+    g_d_rot[i * 4 + 3] = -gw * z0 - gx * y0 + gy * x0 + gz * w0;
+}
+
+constexpr int kThr = 256;
+
+}  // namespace
+
+ApplyDeformGrads apply_deform_backward(const ApplyDeformBwdArgs& a,
+                                       cudaStream_t stream) {
+    ApplyDeformGrads g;
+    g.n = a.n;
+    if (a.n <= 0) return g;
+    const size_t n = (size_t)a.n;
+    g.d_means.reset(n * 3);
+    g.d_scales.reset(n * 3);
+    g.d_rotations.reset(n * 4);
+    g.d_density.reset(n);
+    g.d_d_xyz.reset(n * 3);
+    g.d_d_scaling.reset(n * 3);
+    g.d_d_rotation.reset(n * 4);
+    g.d_d_density.reset(n);
+
+    const int blk = ((int)n + kThr - 1) / kThr;
+    deform_bwd_ms<<<blk, kThr, 0, stream>>>(
+        a.n, a.means, a.scales, a.density, a.d_scaling, a.d_density, a.g_new_means,
+        a.g_new_scales, a.g_new_density, a.flow_multiplicative ? 1 : 0,
+        g.d_means.data(), g.d_scales.data(), g.d_d_xyz.data(), g.d_d_scaling.data(),
+        g.d_density.data(), g.d_d_density.data());
+    XGS_CUDA_CHECK(cudaGetLastError());
+
+    deform_bwd_quat<<<blk, kThr, 0, stream>>>(a.n, a.rotations, a.d_rotation,
+                                              a.g_new_rotations, g.d_rotations.data(),
+                                              g.d_d_rotation.data());
+    XGS_CUDA_CHECK(cudaGetLastError());
+    XGS_CUDA_CHECK(cudaStreamSynchronize(stream));
+    return g;
+}
+
 }  // namespace xgs

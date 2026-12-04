@@ -80,6 +80,8 @@ public:
 private:
     /// 实际计算；要求 n 是 tcnn 的 batch 粒度（256）整数倍。
     Deforms forward_impl(const float* d_xyz, int n, float t, float phase);
+    DeformGrads backward_impl(const float* g_dxyz, const float* g_dscaling,
+                              const float* g_drot, const float* g_ddens, int n);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 

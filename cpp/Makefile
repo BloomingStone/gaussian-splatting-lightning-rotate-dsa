@@ -41,7 +41,7 @@ CU_OBJ     := $(patsubst %.cu,$(BUILD)/%.o,$(CU_SRC))
 
 EXPORT_DIR ?= /tmp/cpp_export
 
-.PHONY: all run run-deform run-render run-volume run-bwd clean deform render volume bwd
+.PHONY: all run run-deform run-render run-volume run-bwd s6 run-s6 clean deform render volume bwd
 all: $(BUILD)/verify_package
 
 $(BUILD):
@@ -76,6 +76,18 @@ $(BUILD)/verify_deform_bwd: src/verify_deform_bwd.cpp src/model.cpp src/camera.c
 
 run-bwd: $(BUILD)/verify_deform_bwd
 	./$(BUILD)/verify_deform_bwd $(EXPORT_DIR)
+
+# ---- Step 6：渲染+形变联合反向 ----
+s6: $(BUILD)/verify_step6
+$(BUILD)/verify_step6: src/verify_step6.cpp src/model.cpp src/camera.cpp \
+                        $(BUILD)/src/deform.o $(BUILD)/src/raster.o \
+                        $(BUILD)/src/gaussians.o \
+                        $(patsubst %.cu,$(BUILD)/%.o,$(RASTER_SRC)) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lstdc++ -o $@
+
+run-s6: $(BUILD)/verify_step6
+	./$(BUILD)/verify_step6 $(EXPORT_DIR)
+	./$(BUILD)/verify_step6 $(EXPORT_DIR) mult
 
 # ---- Step 3：投影 + 光栅化前向 ----
 render: $(BUILD)/verify_render

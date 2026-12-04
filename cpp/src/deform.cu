@@ -961,6 +961,37 @@ void Deform::Impl::finalize_grads() {
 DeformGrads Deform::backward(const float* g_dxyz, const float* g_dscaling,
                              const float* g_drot, const float* g_ddens, int n) {
     Impl& I = *impl_;
+    // forward 内部会把 batch 补齐到 256 的整数倍，反向需做同样处理
+    const int np = ((n + 255) / 256) * 256;
+    if (np != n) {
+        auto pad = [&](const float* src, int ch) {
+            GpuBuffer b((size_t)np * ch);
+            XGS_CUDA_CHECK(cudaMemcpyAsync(b.data(), src, (size_t)n * ch * sizeof(float),
+                                           cudaMemcpyDeviceToDevice, I.stream));
+            XGS_CUDA_CHECK(cudaMemsetAsync(b.data() + (size_t)n * ch, 0,
+                                           (size_t)(np - n) * ch * sizeof(float),
+                                           I.stream));
+            XGS_CUDA_CHECK(cudaStreamSynchronize(I.stream));
+            return b;
+        };
+        GpuBuffer a = pad(g_dxyz, 3), b = pad(g_dscaling, 3), c = pad(g_drot, 4),
+                  e = pad(g_ddens, 1);
+        DeformGrads big = backward_impl(a.data(), b.data(), c.data(), e.data(), np);
+        DeformGrads out;
+        out.n = n;
+        out.d_input.reset((size_t)n * 3);
+        XGS_CUDA_CHECK(cudaMemcpyAsync(out.d_input.data(), big.d_input.data(),
+                                       (size_t)n * 3 * sizeof(float),
+                                       cudaMemcpyDeviceToDevice, I.stream));
+        XGS_CUDA_CHECK(cudaStreamSynchronize(I.stream));
+        return out;
+    }
+    return backward_impl(g_dxyz, g_dscaling, g_drot, g_ddens, n);
+}
+
+DeformGrads Deform::backward_impl(const float* g_dxyz, const float* g_dscaling,
+                                  const float* g_drot, const float* g_ddens, int n) {
+    Impl& I = *impl_;
     if (!I.training) throw std::runtime_error("backward 需要先 set_training(true)");
     if (n != I.embed_fn.fwd_n) throw std::runtime_error("backward 的 n 必须与 forward 一致");
 
