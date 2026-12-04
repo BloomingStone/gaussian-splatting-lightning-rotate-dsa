@@ -36,12 +36,14 @@ VOXEL_SRC  := third_party/gs_voxelizer/optim_to_render.cu \
               third_party/gs_voxelizer/voxelize.cu
 
 CU_SRC     := src/deform.cu src/raster.cu src/voxel.cu src/gaussians.cu src/loss.cu \
+              src/densify.cu \
               $(RASTER_SRC) $(VOXEL_SRC)
 CU_OBJ     := $(patsubst %.cu,$(BUILD)/%.o,$(CU_SRC))
 
 EXPORT_DIR ?= /tmp/cpp_export
 
-.PHONY: all run run-deform run-render run-volume run-bwd s6 run-s6 s7 run-s7 clean deform render volume bwd
+.PHONY: all run run-deform run-render run-volume run-bwd s6 run-s6 s7 run-s7 \
+        s8 run-s8 clean deform render volume bwd
 all: $(BUILD)/verify_package
 
 $(BUILD):
@@ -100,6 +102,15 @@ run-s7: $(BUILD)/verify_loss
 run-s6: $(BUILD)/verify_step6
 	./$(BUILD)/verify_step6 $(EXPORT_DIR)
 	./$(BUILD)/verify_step6 $(EXPORT_DIR) mult
+
+# ---- Step 8：densify / prune / density reset ----
+s8: $(BUILD)/verify_densify
+$(BUILD)/verify_densify: src/verify_densify.cpp src/model.cpp src/camera.cpp \
+                        $(BUILD)/src/densify.o | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $^ -lstdc++ -o $@
+
+run-s8: $(BUILD)/verify_densify
+	./$(BUILD)/verify_densify $(EXPORT_DIR)
 
 # ---- Step 3：投影 + 光栅化前向 ----
 render: $(BUILD)/verify_render

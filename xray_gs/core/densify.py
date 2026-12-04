@@ -28,8 +28,14 @@ _GAUSS_KEYS = (MEAN, DENSITY, SCALE, ROTATION)
 # ---------------------------------------------------------------------------
 # optimizer <-> 参数同步工具
 # ---------------------------------------------------------------------------
-def _rebuild_param(optimizer: Optimizer, group: dict, new_data: torch.Tensor) -> None:
-    """用 new_data 替换 group 的单参数，并同步 Adam 状态。"""
+def _rebuild_param(optimizer: Optimizer, group: dict, new_data: torch.Tensor,
+                   keep: torch.Tensor | None = None) -> None:
+    """用 new_data 替换 group 的单参数，并同步 Adam 状态。
+
+    ``keep`` 在**删行**时必须传入：参数是用 ``data[keep]`` 选的，
+    Adam 矩也必须用同一个 mask 选，否则剪枝后动量与高斯完全错位
+    （旧实现走 ``_resize_state`` 的 ``state[:n_new]`` 分支，只是截断）。
+    """
     old_p = group["params"][0]
     new_p = nn.Parameter(new_data.detach().clone().requires_grad_(True))
     state = optimizer.state.pop(old_p, None)
@@ -37,7 +43,10 @@ def _rebuild_param(optimizer: Optimizer, group: dict, new_data: torch.Tensor) ->
         # exp_avg / exp_avg_sq 与参数同形
         for key in ("exp_avg", "exp_avg_sq"):
             if key in state and torch.is_tensor(state[key]):
-                state[key] = _resize_state(state[key], new_data)
+                if keep is not None:
+                    state[key] = state[key][keep]
+                else:
+                    state[key] = _resize_state(state[key], new_data)
         optimizer.state[new_p] = state
     group["params"][0] = new_p
 
@@ -237,7 +246,7 @@ class DensifyController:
                 if group["name"] not in _GAUSS_KEYS:
                     continue
                 new_data = group["params"][0].data[keep]
-                _rebuild_param(opt, group, new_data)
+                _rebuild_param(opt, group, new_data, keep=keep)
         _sync_gaussians(gaussians, optimizers)
         rec = getattr(gaussians, "deforms_recorder", None)
         if rec is not None:

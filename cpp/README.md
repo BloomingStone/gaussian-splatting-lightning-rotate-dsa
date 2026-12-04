@@ -17,7 +17,7 @@ Python 侧 `xray_gs` 的 C++ 实现。
 | 5 | 形变场反向 + Adam | ✅ | `./build/verify_deform_bwd` → relL2 ≤ 4.1e-3 |
 | 6 | 渲染+形变联合反向 | ✅ | `./build/verify_step6` → relL2 ≤ 2.1%（两密度分支） |
 | 7 | L1/L2 + SSIM 损失及反向 | ✅ | `./build/verify_loss` → loss rel ≤ 6e-5, grad relL2 1.5e-4 |
-| 8 | densify / 密度控制器 | ⬜ | — |
+| 8 | densify / 密度控制器 | ✅ | `./build/verify_densify` → 参数 1e-8，Adam 矩逐位相同 |
 | 9 | NIfTI + CLI + exe | ⬜ | — |
 
 ## 构建

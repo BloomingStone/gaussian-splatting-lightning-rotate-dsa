@@ -238,6 +238,9 @@ RenderGrads render_log_i_backward(const RenderArgs& a, const RenderCache& cache,
         reinterpret_cast<float4*>(g.d_rotations.data()));
     XGS_CUDA_CHECK(cudaGetLastError());
     XGS_CUDA_CHECK(cudaStreamSynchronize(stream));
+    // d_pos2d 就是 python 的 means2D.grad，densify 的梯度判据直接用它。
+    // 必须在 optim_to_render_backward 之后才能 move（kernel 还在读）。
+    g.d_pos2d = std::move(d_pos2d);
     return g;
 }
 

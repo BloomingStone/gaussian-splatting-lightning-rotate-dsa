@@ -55,6 +55,9 @@ struct RenderGrads {
     GpuBuffer d_scales;     ///< (n,3)
     GpuBuffer d_rotations;  ///< (n,4)
     GpuBuffer d_density;    ///< (n,1)
+    /// (n,2) 损失对**屏幕空间 2D 投影位置**的梯度，即 python 的 ``means2D.grad``。
+    /// densify 的梯度判据只用它（3D 的 d_means 已被投影链式法则污染）。
+    GpuBuffer d_pos2d;
     int n = 0;
 };
 
