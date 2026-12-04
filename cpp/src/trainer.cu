@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <unordered_map>
 #include <stdexcept>
 #include <vector>
 
@@ -18,6 +20,7 @@
 #include "xray_gs/gaussians.h"
 #include "xray_gs/gpu.h"
 #include "xray_gs/loss.h"
+#include "xray_gs/model.h"
 #include "xray_gs/raster.h"
 
 namespace xgs {
@@ -487,6 +490,41 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         dump("out_m_means.bin", st.m_means);
         dump("out_v_means.bin", st.v_means);
         dump("out_g_means.bin", st.g_means);
+    }
+
+    // ---- 导出训练后的模型包（可直接给 info/extract/render 用）----
+    {
+        namespace fs = std::filesystem;
+        const std::string out_dir = dir + "/trained";
+        std::error_code ec;
+        fs::create_directories(out_dir, ec);
+        auto dl = [](const GpuBuffer& b) {
+            std::vector<float> h(b.size());
+            b.download(h.data(), h.size());
+            return h;
+        };
+        std::unordered_map<std::string, std::vector<float>> ov;
+        // 导出格式存的是**激活后**的量（log-scales / 归一化四元数 / softplus 密度）
+        GpuBuffer act_dens = st.activated_density();
+        GpuBuffer act_scl = st.activated_scales();
+        GpuBuffer act_rot = st.normalized_rotations();
+        ov["gaussians.means"] = dl(st.means);
+        ov["gaussians.density"] = dl(act_dens);
+        ov["gaussians.scales"] = dl(act_scl);
+        ov["gaussians.rotations"] = dl(act_rot);
+        for (const auto& nm : tensor_names(json_text)) {
+            if (ov.count(nm)) continue;
+            const float* master = nullptr;
+            const size_t cnt = deform.param_grad(nm, nullptr, &master);
+            if (!cnt || !master) continue;
+            std::vector<float> h(cnt);
+            cudaMemcpy(h.data(), master, cnt * sizeof(float),
+                       cudaMemcpyDeviceToHost);
+            ov[nm] = std::move(h);
+        }
+        save_model(out_dir, json_text, tbin, st.n, ov);
+        std::printf("训练结果已导出: %s  (n_gauss=%d)\n", out_dir.c_str(), st.n);
+        std::fflush(stdout);
     }
 
     // 落盘逐步日志，便于和 py_loss.bin 对齐

@@ -2,6 +2,7 @@
 
 #include <fstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace xgs {
 
@@ -56,6 +57,84 @@ const TensorView& ModelPackage::tensor(const std::string& name) const {
     auto it = views_.find(name);
     if (it == views_.end()) throw std::runtime_error("找不到张量 " + name);
     return it->second;
+}
+
+std::vector<std::string> tensor_names(const std::string& json_text) {
+    const auto j = nlohmann::json::parse(json_text);
+    std::vector<std::string> out;
+    for (auto it = j.at("tensors_bin").at("tensors").begin();
+         it != j.at("tensors_bin").at("tensors").end(); ++it) {
+        out.push_back(it.key());
+    }
+    return out;
+}
+
+void save_model(const std::string& dir, const std::string& json_text,
+                const std::vector<float>& src_bin, int64_t n_gaussians,
+                const std::unordered_map<std::string, std::vector<float>>&
+                    overrides) {
+    auto j = nlohmann::ordered_json::parse(json_text);
+    if (j.contains("gaussians") && j["gaussians"].contains("n")) {
+        j["gaussians"]["n"] = n_gaussians;
+    }
+    auto& tb = j["tensors_bin"];
+    tb["file"] = "tensors.bin";
+    const auto& old = j["tensors_bin"]["tensors"];
+
+    nlohmann::ordered_json tensors = nlohmann::ordered_json::object();
+    std::vector<float> bin;
+    for (auto it = old.begin(); it != old.end(); ++it) {
+        std::vector<int64_t> shape;
+        for (auto& s : it.value().at("shape")) shape.push_back(s.get<int64_t>());
+
+        std::vector<float> data;
+        auto f = overrides.find(it.key());
+        if (f != overrides.end()) {
+            data = f->second;
+            // 尾部维度不变，首维按新长度重算
+            int64_t tail = 1;
+            for (size_t k = 1; k < shape.size(); ++k) tail *= shape[k];
+            if (tail <= 0) tail = 1;
+            if (!shape.empty()) {
+                shape[0] = static_cast<int64_t>(data.size()) / tail;
+            } else {
+                shape = {static_cast<int64_t>(data.size())};
+            }
+        } else {
+            // 沿用原 bin 的对应片段
+            const int64_t off = it.value().at("offset").get<int64_t>() /
+                                static_cast<int64_t>(sizeof(float));
+            int64_t numel = 1;
+            for (auto s : shape) numel *= s;
+            const int64_t avail = static_cast<int64_t>(src_bin.size()) - off;
+            if (off < 0 || numel > avail) {
+                throw std::runtime_error("原张量越界: " + it.key());
+            }
+            data.assign(src_bin.begin() + off, src_bin.begin() + off + numel);
+        }
+        tensors[it.key()] = {
+            {"shape", shape},
+            {"offset", static_cast<int64_t>(bin.size()) * 4},
+            {"nbytes", static_cast<int64_t>(data.size()) * 4},
+        };
+        bin.insert(bin.end(), data.begin(), data.end());
+    }
+    tb["tensors"] = tensors;
+    tb["nbytes"] = static_cast<int64_t>(bin.size()) * 4;
+    tb["dtype"] = "float32";
+
+    {
+        std::ofstream f(dir + "/model.json", std::ios::binary);
+        if (!f) throw std::runtime_error("无法写入 " + dir + "/model.json");
+        const std::string txt = j.dump(2);
+        f.write(txt.data(), static_cast<std::streamsize>(txt.size()));
+    }
+    {
+        std::ofstream f(dir + "/tensors.bin", std::ios::binary);
+        if (!f) throw std::runtime_error("无法写入 " + dir + "/tensors.bin");
+        f.write(reinterpret_cast<const char*>(bin.data()),
+                static_cast<std::streamsize>(bin.size() * 4));
+    }
 }
 
 int64_t ModelPackage::n_gaussians() const {

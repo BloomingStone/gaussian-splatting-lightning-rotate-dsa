@@ -48,4 +48,17 @@ private:
     std::unordered_map<std::string, TensorView> views_;
 };
 
+/// model.json 中 `tensors_bin.tensors` 的**声明顺序**名字列表。
+std::vector<std::string> tensor_names(const std::string& json_text);
+
+/// 以 `json_text` 为模板重写 `<dir>/model.json` + `<dir>/tensors.bin`。
+///
+/// - `src_bin`：原 tensors.bin 全量，`overrides` 里没有的张量按原偏移原样拷贝；
+/// - `overrides`：张量名 → 新数据（长度可不同，会自动按「尾部维度不变」重算首维）；
+/// - `n_gaussians`：写进 `gaussians.n`。
+void save_model(const std::string& dir, const std::string& json_text,
+                const std::vector<float>& src_bin, int64_t n_gaussians,
+                const std::unordered_map<std::string, std::vector<float>>&
+                    overrides);
+
 }  // namespace xgs
