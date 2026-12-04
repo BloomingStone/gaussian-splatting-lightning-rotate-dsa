@@ -41,7 +41,7 @@ CU_OBJ     := $(patsubst %.cu,$(BUILD)/%.o,$(CU_SRC))
 
 EXPORT_DIR ?= /tmp/cpp_export
 
-.PHONY: all run run-deform run-render run-volume clean deform render volume
+.PHONY: all run run-deform run-render run-volume run-bwd clean deform render volume bwd
 all: $(BUILD)/verify_package
 
 $(BUILD):
@@ -67,6 +67,15 @@ $(BUILD)/verify_deform: src/verify_deform.cpp src/model.cpp src/camera.cpp \
 
 run-deform: $(BUILD)/verify_deform
 	./$(BUILD)/verify_deform $(EXPORT_DIR)
+
+# ---- Step 5：形变场反向 ----
+bwd: $(BUILD)/verify_deform_bwd
+$(BUILD)/verify_deform_bwd: src/verify_deform_bwd.cpp src/model.cpp src/camera.cpp \
+                        $(BUILD)/src/deform.o | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) $^ $(TCNN_LIBS) -lstdc++ -o $@
+
+run-bwd: $(BUILD)/verify_deform_bwd
+	./$(BUILD)/verify_deform_bwd $(EXPORT_DIR)
 
 # ---- Step 3：投影 + 光栅化前向 ----
 render: $(BUILD)/verify_render

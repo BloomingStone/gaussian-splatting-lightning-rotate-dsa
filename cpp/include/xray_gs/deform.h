@@ -23,6 +23,12 @@
 
 namespace xgs {
 
+/// 形变场反向输出：dL/d(xyz 输入)。
+struct DeformGrads {
+    GpuBuffer d_input;   // (N,3)
+    int n = 0;
+};
+
 /// 形变场输出（device 内存，float32）。
 struct Deforms {
     GpuBuffer d_xyz;       // (N,3)
@@ -49,6 +55,27 @@ public:
 
     /// 前向。`d_xyz` 为 device 上的 (n,3) 世界坐标（不会被修改）。
     Deforms forward(const float* d_xyz, int n, float t, float phase);
+
+    /// 反向：给定四个输出的梯度，返回 dL/d(xyz 输入)，并把参数梯度写进各模块。
+    /// 必须在同一次 forward（training 模式）之后调用，且 n 需与之一致。
+    DeformGrads backward(const float* g_dxyz, const float* g_dscaling,
+                         const float* g_drot, const float* g_ddens, int n);
+
+    /// 训练模式：forward 会保存反向所需的 Context / 中间量。
+    void set_training(bool on);
+
+    /// 梯度清零（tcnn 精度 + fp32 两份）。
+    void zero_grad();
+
+    /// fp32 master → tcnn 参数（fp16 时做转换）。
+    void sync_inference_params();
+
+    /// 一次 Adam 更新（step 从 1 开始），完成后自动同步到 tcnn 参数。
+    void adam_step(float lr, float beta1, float beta2, float eps, int step);
+
+    /// 按 tensors_bin 张量名取 fp32 梯度/参数指针；返回元素数，找不到返回 0。
+    size_t param_grad(const std::string& name, const float** grad,
+                      const float** master);
 
 private:
     /// 实际计算；要求 n 是 tcnn 的 batch 粒度（256）整数倍。
