@@ -121,6 +121,14 @@ def main() -> None:
     iio.imwrite(path, np.vstack(rows))
     print(f"写出 {path}")
 
+    # ---- 逐张 PGM -> PNG（PGM 这种格式大部分看图软件不认）----
+    png_dir = os.path.join(args.render_dir, "png")
+    os.makedirs(png_dir, exist_ok=True)
+    for cid in ids:
+        stem = os.path.splitext(os.path.basename(files[cid]))[0]
+        iio.imwrite(os.path.join(png_dir, stem + ".png"), read_pgm(files[cid]))
+    print(f"写出 {png_dir}/  ({len(ids)} 张 PNG)")
+
     # ---- 3D MIP ----
     if not args.volume:
         return

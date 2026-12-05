@@ -59,6 +59,35 @@ xgs train    --export TRAIN_DIR [--steps N]
 > **PGM 不能用来算 PSNR**：`write_pgm` 对每张图单独做 min-max 归一化，
 > 绝对强度被丢掉了。定量请用 `--raw`。
 
+### 关于 PGM
+
+PGM（Portable GrayMap）是 netpbm 家族里最简单的灰度图格式，纯二进制、无压缩，
+头是 ASCII：
+
+```
+P5\n512 512\n255\n<512*512 个字节的像素>
+```
+
+选它是因为写它只要 10 行代码、不引第三方库。缺点是：**大部分看图软件、浏览器、
+VS Code 预览都不认**。
+
+想用眼睛看的话，任选一种：
+
+```bash
+# 1) 转 PNG（推荐，tools/make_report.py 会自动做）
+python cpp/tools/make_report.py --render-dir <out> --out <out>   # -> <out>/render/png/
+
+# 2) 系统工具
+transfertorgb.py -png <out>/render_cam0000_t0.000_p0.000.pgm   # netpbm 包
+pnmtopng <out>/render_cam0000_t0.000_p0.000.pgm > a.png        # netpbm 包
+convert  <out>/render_cam0000_t0.000_p0.000.pgm a.png          # ImageMagick
+
+# 3) 一行 Python
+python -c "import imageio.v3 as i; i.imwrite('a.png', i.imread('x.pgm'))"
+```
+
+现成的 `outputs/cpp_xray_gs_stage1/render/png/` 里已经有转好的 PNG。
+
 现成的一次 stage1 从零训练结果，可以直接去看：
 
 ```

@@ -55,6 +55,68 @@ def cam_to_json(c) -> dict:
     }
 
 
+def _inv_softplus(y: np.ndarray) -> np.ndarray:
+    """Softplus(threshold=10) 的反函数。"""
+    return np.log(np.expm1(y.astype(np.float64))).astype(np.float32)
+
+
+def load_gaussians_from_pkg(dirpath: str) -> dict:
+    """从模型包读高斯并转成 raw 参数（与 GaussianStore 的激活约定互逆）。
+
+    包里存的是**激活后**的值：``scales=Softplus(raw)``、
+    ``density=MU_WATER*Softplus(raw)``、``rotations=normalize(raw)``。
+    normalize 是幂等的，所以旋转直接用归一化后的四元数当 raw 即可。
+    """
+    from xray_gs.core.gaussians import MU_WATER
+
+    with open(os.path.join(dirpath, "model.json")) as f:
+        J = json.load(f)
+    tb = J["tensors_bin"]["tensors"]
+    bin_ = np.fromfile(os.path.join(dirpath, J["tensors_bin"]["file"]),
+                       dtype=np.float32)
+
+    def get(name: str) -> np.ndarray:
+        meta = tb[name]
+        off = meta["offset"] // 4
+        cnt = meta["nbytes"] // 4
+        return bin_[off:off + cnt].reshape(meta["shape"])
+
+    out = {
+        "means": get("gaussians.means").astype(np.float32),
+        "scales": _inv_softplus(get("gaussians.scales")),
+        "rotations": get("gaussians.rotations").astype(np.float32),
+        "density": _inv_softplus(get("gaussians.density") / MU_WATER).reshape(-1, 1),
+    }
+    return out
+
+
+def merge_tensor_values(src_dir: str, dst_dir: str) -> int:
+    """把 src 包里同名张量的**数值**搬进 dst 包（保留 dst 的 model.json）。
+
+    只处理两边都有且 ``nbytes`` 一致的名字；返回迁移个数。
+    """
+    def load(d):
+        with open(os.path.join(d, "model.json")) as f:
+            J = json.load(f)
+        b = np.fromfile(os.path.join(d, J["tensors_bin"]["file"]), dtype=np.float32)
+        return J, J["tensors_bin"]["tensors"], b
+
+    _, s_tb, s_bin = load(src_dir)
+    d_json, d_tb, d_bin = load(dst_dir)
+
+    n = 0
+    for name, dm in d_tb.items():
+        sm = s_tb.get(name)
+        if sm is None or sm["nbytes"] != dm["nbytes"]:
+            continue
+        do, dc = dm["offset"] // 4, dm["nbytes"] // 4
+        so = sm["offset"] // 4
+        d_bin[do:do + dc] = s_bin[so:so + dc]
+        n += 1
+    d_bin.tofile(os.path.join(dst_dir, d_json["tensors_bin"]["file"]))
+    return n
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/xray_gs/stage1.yaml")
@@ -66,10 +128,19 @@ def main() -> int:
                          "depth_conc 采样与 AST 噪声）")
     ap.add_argument("--keep-ast", action="store_true", help="保留 AST 抖动")
     ap.add_argument("--init-from", default=None,
-                    help="从 checkpoint 续训（推荐：这样两边从同一个非平凡状态出发，"
-                         "densify 也能真实触发）")
-    ap.add_argument("--weights-dir", default="/tmp/cpp_export",
-                    help="提供 model.json + tensors.bin（初始形变场权重）的目录")
+                    help="从 pytorch checkpoint 续训（推荐：这样两边从同一个非平凡状态"
+                         "出发，densify 也能真实触发）")
+    ap.add_argument("--weights-dir", default=None,
+                    help="提供 model.json + tensors.bin（初始形变场权重）的目录。"
+                         "给了就直接用这俩文件，否则 --no-train 时导出现场随机初始化的"
+                         "形变场")
+    ap.add_argument("--gaussians-from", default=None, metavar="DIR",
+                    help="从模型包取初始高斯（means/density/scales/rotations），"
+                         "自动反激活成 raw 参数。stage2 用它接 stage1 的结果")
+    ap.add_argument("--deform-init", default=None, metavar="DIR",
+                    help="model.json 按**当前配置**生成（这样才能带上 stage2 的 "
+                         "enable_flow / flow_gate.bias），只把同名张量的**数值**"
+                         "从 DIR 里的 tensors.bin 拷过来")
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -95,25 +166,41 @@ def main() -> int:
           f"flow={cfg.deform.enable_flow}  mult={cfg.deform.flow_multiplicative}")
 
     # ---- 初始高斯（训练前）----
-    init = {}
-    for k in ("means", "density", "scales", "rotations"):
-        init[k] = tr.gaussians.gaussians[k].detach().cpu().numpy().astype(np.float32)
+    if args.gaussians_from:
+        init = load_gaussians_from_pkg(args.gaussians_from)
+        n = int(init["means"].shape[0])
+        print(f"初始高斯取自 {args.gaussians_from}  n={n}")
+    else:
+        init = {}
+        for k in ("means", "density", "scales", "rotations"):
+            init[k] = tr.gaussians.gaussians[k].detach().cpu().numpy().astype(np.float32)
     for k, v in init.items():
         v.tofile(os.path.join(args.out, f"init_{k}.bin"))
 
     # ---- 形变场初始权重（C++ Deform 需要 model.json + tensors.bin）----
-    if args.no_train:
-        # 直接从当前 Trainer（未训练 = 随机初始化的形变场）导出
-        from xray_gs.export_model import export_model
-        export_model(tr, args.out, with_golden=False)
-        print("已从随机初始化的 deform 导出 model.json / tensors.bin")
-    else:
+    if args.weights_dir:
         import shutil
         for fn in ("model.json", "tensors.bin"):
             src = os.path.join(args.weights_dir, fn)
             if not os.path.exists(src):
                 raise SystemExit(f"缺 {src}（用 --weights-dir 指定）")
             shutil.copyfile(src, os.path.join(args.out, fn))
+        print(f"形变场权重取自 {args.weights_dir}")
+    elif args.deform_init:
+        # json 必须是**当前配置**生成的：stage1 的包里 enable_flow=false、
+        # 也没有 flow_gate.bias，直接拷过去 C++ 建不出 flow 分支。
+        from xray_gs.export_model import export_model
+        export_model(tr, args.out, with_golden=False)
+        cnt = merge_tensor_values(args.deform_init, args.out)
+        print(f"model.json 按当前配置生成；{cnt} 个形变张量数值取自 "
+              f"{args.deform_init}")
+    elif args.no_train:
+        # 直接从当前 Trainer（未训练 = 随机初始化的形变场）导出
+        from xray_gs.export_model import export_model
+        export_model(tr, args.out, with_golden=False)
+        print("已从随机初始化的 deform 导出 model.json / tensors.bin")
+    else:
+        raise SystemExit("要么给 --no-train（随机初始化），要么给 --weights-dir")
 
     # ---- 训练集相机 + 名称→下标 ----
     train_set = tr.train_loader.dataset

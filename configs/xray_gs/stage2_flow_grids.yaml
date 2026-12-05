@@ -1,0 +1,52 @@
+# stage2（本地可跑版）：造影剂流动（乘法 flow）
+#
+# 与 stage2_mult.yaml 同一套超参，只是数据换成和 stage1 同一个 case：
+# stage1 用 `start_frame: 40`（对比剂已充满，学静态几何 + 心脏运动），
+# stage2 用 **0-180 全帧**（包含造影剂充填的动态过程，学 flow）。
+#
+# 前置：先跑完 stage1（configs/xray_gs/stage1.yaml），用它的模型包初始化——
+# 高斯 + motion 分支冻结，只训 flow 分支。
+out_dir: outputs/xray_gs/example_grids_stage2
+max_steps: 10000
+init_from: null            # 走 C++ 侧 stage1 模型包，不用 pytorch ckpt
+freeze: [gaussians, deform.motion]
+seed: 42
+log_every: 500
+val_every: 5000
+val_batches: 20
+save_iterations: [10000]
+
+data:
+  data_dir: data/example_grids
+  start_frame: 0
+  end_frame: 180
+  use_grid_val: true
+  grid_phase_stride: 20
+  num_points: 10000
+
+deform:
+  enable_flow: true
+  flow_multiplicative: true
+  x_multires: 13
+  log2_hashmap_size: 19
+  max_resolution: 128
+  max_rotation: 0.3
+  phase_periodic: true
+  phase_multires: 4
+  d_scaling_min: -0.5
+  flow_temporal_smooth: false
+  flow_temporal_eps: 0.05
+
+loss:
+  w_gray: 1.0
+  w_ssim: 1.0
+  w_d_density: 0.0
+  w_flow_gate: 0.0          # 乘法 flow 关闭 gate
+  w_flow_spatial_smooth: 0.0
+  w_flow_temporal_smooth: 0.0
+
+densify:
+  enable: false             # 高斯冻结时不 densify
+
+deform_opt:
+  lr: 0.0005                # 乘法 flow 在 1e-3 下会塌缩，5e-4 最稳
