@@ -32,6 +32,31 @@ python tools/py_step10_train_pkg.py \
 
 `make run-train` 是 3+4 的快捷方式（`EXPORT_DIR` / `STEPS` 可覆盖）。
 
+### stage2（造影剂流动，乘法 flow）
+
+stage1 收敛后，冻结高斯和 motion 分支，只用 stage1 的模型包初始化再训 flow：
+
+```bash
+# 1) 导出 stage2 包：model.json 要按 stage2 配置重新生成（带上 enable_flow
+#    和 flow_gate.bias=4.0），只把张量数值从 stage1 包迁过来
+python tools/py_step10_train_pkg.py --config ../configs/xray_gs/stage2_flow_grids.yaml \
+    --steps 10000 --out /tmp/cpp_s2 --no-train \
+    --deform-init    ../outputs/cpp_xray_gs_stage1/model \
+    --gaussians-from ../outputs/cpp_xray_gs_stage1/model
+rm -f /tmp/cpp_s2/{ast_noise,depth_perms,py_loss}.bin
+
+# 2) 训练
+./build/xgs train --export /tmp/cpp_s2 --steps 10000
+
+# 3) 不同时刻的密度体（看流动）
+./build/xgs extract --export /tmp/cpp_s2/trained --out /tmp/s2 --time 0.05 --phase 0.05
+./build/xgs extract --export /tmp/cpp_s2/trained --out /tmp/s2 --time 0.95 --phase 0.95
+```
+
+> `--weights-dir` 是「整包照搬」（同 stage 续训），`--deform-init` 是
+> 「json 按当前配置生成、只搬张量数值」（跨 stage）—— 用错会导致 C++ 建不出
+> flow 分支。
+
 ### CLI
 
 ```
@@ -86,16 +111,16 @@ convert  <out>/render_cam0000_t0.000_p0.000.pgm a.png          # ImageMagick
 python -c "import imageio.v3 as i; i.imwrite('a.png', i.imread('x.pgm'))"
 ```
 
-现成的 `outputs/cpp_xray_gs_stage1/render/png/` 里已经有转好的 PNG。
-
-现成的一次 stage1 从零训练结果，可以直接去看：
+现成的结果可以直接去看，两个目录结构一样：
 
 ```
-outputs/cpp_xray_gs_stage1/
+outputs/cpp_xray_gs_stage1/   # stage1：静态 3D 重建
+outputs/cpp_xray_gs_stage2/   # stage2：造影剂流动（volume/mip_strip.png 最直观）
 ├── model/     # 训练好的模型包（可再喂 extract/render）
 ├── volume/    # density / label NIfTI + 三视图 MIP png
-├── render/    # 逐相机 PGM + grid.png 拼图
-└── train.log
+├── render/    # 逐相机 PGM + png/ + grid 拼图
+├── train.log
+└── README.md  # 这个 case 的具体数字与看图指引
 ```
 
 ## 架构

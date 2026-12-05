@@ -62,6 +62,9 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--render-dir", required=True)
     ap.add_argument("--volume", default="")
+    ap.add_argument("--volume-strip", nargs="*", default=[],
+                    help="多个时刻的体积（按顺序）；会额外生成\n"
+                         "volume/mip_strip.png（行=三向 MIP，列=时刻）")
     ap.add_argument("--gt-bin", default="", help="训练包的 gt_cams.bin（float32, [N,H,W]）")
     ap.add_argument("--cam-offset", type=int, default=None,
                     help="train_idx = model_idx - offset；不给则按 GT 数量猜")
@@ -128,6 +131,28 @@ def main() -> None:
         stem = os.path.splitext(os.path.basename(files[cid]))[0]
         iio.imwrite(os.path.join(png_dir, stem + ".png"), read_pgm(files[cid]))
     print(f"写出 {png_dir}/  ({len(ids)} 张 PNG)")
+
+    # ---- 多时刻体积拼图（看 flow / 运动）----
+    if args.volume_strip:
+        import nibabel as nib
+
+        vols = [np.asarray(nib.load(p).dataobj, dtype=np.float32)
+                for p in args.volume_strip]
+        rows = []
+        for name, ax in (("axial", 2), ("coronal", 1), ("sagittal", 0)):
+            rows.append(np.hstack([norm8(mip(v, ax)) for v in vols]))
+        # 三个方向的 MIP 宽高不一样（512x512 / 512x224 / 512x224），右侧补黑
+        wmax = max(r.shape[1] for r in rows)
+        rows = [np.pad(r, ((0, 0), (0, wmax - r.shape[1])), constant_values=0)
+                for r in rows]
+        p = os.path.join(args.out, "volume", "mip_strip.png")
+        iio.imwrite(p, np.vstack(rows))
+        print(f"写出 {p}  （行=axial/coronal/sagittal，列={len(vols)} 个时刻）")
+        for i in range(len(vols)):
+            for j in range(i + 1, len(vols)):
+                a, b = vols[i].ravel(), vols[j].ravel()
+                print(f"  t#{i} vs t#{j}: relL2={np.linalg.norm(a-b)/max(np.linalg.norm(a),1e-9):.4f} "
+                      f"corr={np.corrcoef(a, b)[0,1]:.4f}")
 
     # ---- 3D MIP ----
     if not args.volume:
