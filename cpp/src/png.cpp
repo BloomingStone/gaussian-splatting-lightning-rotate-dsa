@@ -47,7 +47,9 @@ bool write_png_gray8(const std::string& path, const unsigned char* px, int h, in
 
     uLongf cap = compressBound(static_cast<uLong>(raw.size()));
     std::vector<unsigned char> comp(cap);
-    if (compress2(comp.data(), &cap, raw.data(), static_cast<uLong>(raw.size()), 6) !=
+    // level 1：这是给人看的预览图，体积不是问题；level 6 在 512x512 上要
+    // ~13 ms/张，level 1 只要 ~1 ms。
+    if (compress2(comp.data(), &cap, raw.data(), static_cast<uLong>(raw.size()), 1) !=
         Z_OK) {
         return false;
     }

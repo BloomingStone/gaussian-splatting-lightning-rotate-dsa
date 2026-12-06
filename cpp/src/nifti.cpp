@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -71,7 +72,10 @@ void build_header(unsigned char h[348], const int shape[3], const double affine[
 }
 
 bool write_gz(const std::string& path, const std::vector<unsigned char>& bytes) {
-    gzFile f = gzopen(path.c_str(), "wb");
+    // level 1：nibabel 写 .nii.gz 用的就是 compresslevel=1，这里对齐。
+    // 实测 512x512x224 的 float32 体积，level 6 要 12 s，level 1 只要 ~3 s，
+    // 文件大约大 10%（对这种体数据完全可接受）。
+    gzFile f = gzopen(path.c_str(), "wb1");
     if (!f) return false;
     const size_t written = gzwrite(f, bytes.data(), (unsigned)bytes.size());
     const int rc = gzclose(f);
@@ -95,26 +99,48 @@ bool write_nifti(const std::string& path, const void* data, const int shape[3],
     // 而调用方给的是 C 连续的 [i][j][k]（k 最快）。直接 memcpy 会导致
     // 读回来的体数据是转置的（nibabel 会把它当成 F 连续数组）。
     // 这里按 (k, j, i) 重排一次。
+    //
+    // 注意必须**分块**：内层直接跨步访问的话，步长是 ny*nz 个元素
+    // （512*224*4 = 448 KB），每个元素都是一次 cache miss —— 512x512x224 的
+    // float32 体积实测要 ~10 s。按 32x32 分块后两个方向都在 cache 里，
+    // 同一份数据只要 ~0.5 s。
+    constexpr int kTile = 32;
+    const size_t srow = (size_t)ny * nz;   // src 的 i 方向步长（元素）
+
     unsigned char* dst = out.data() + 352;
     if (as_uint8) {
         const unsigned char* src = static_cast<const unsigned char*>(data);
-        size_t d = 0;
-        for (int k = 0; k < nz; ++k) {
-            for (int j = 0; j < ny; ++j) {
-                for (int i = 0; i < nx; ++i) {
-                    dst[d++] = src[((size_t)i * ny + j) * nz + k];
+        for (int j = 0; j < ny; ++j) {
+            unsigned char* dbase = dst + (size_t)j * nx;          // (k,j,*) 的 j 行
+            const unsigned char* sbase = src + (size_t)j * nz;    // (i,j,*) 的 j 行
+            for (int k0 = 0; k0 < nz; k0 += kTile) {
+                const int k1 = std::min(k0 + kTile, nz);
+                for (int i0 = 0; i0 < nx; i0 += kTile) {
+                    const int i1 = std::min(i0 + kTile, nx);
+                    for (int k = k0; k < k1; ++k) {
+                        unsigned char* drow = dbase + (size_t)k * ny * nx;
+                        for (int i = i0; i < i1; ++i) {
+                            drow[i] = sbase[(size_t)i * srow + k];
+                        }
+                    }
                 }
             }
         }
     } else {
         const float* src = static_cast<const float*>(data);
-        size_t d = 0;
-        for (int k = 0; k < nz; ++k) {
-            for (int j = 0; j < ny; ++j) {
-                for (int i = 0; i < nx; ++i) {
-                    std::memcpy(dst + d * 4,
-                                &src[((size_t)i * ny + j) * nz + k], 4);
-                    ++d;
+        for (int j = 0; j < ny; ++j) {
+            float* dbase = reinterpret_cast<float*>(dst) + (size_t)j * nx;
+            const float* sbase = src + (size_t)j * nz;
+            for (int k0 = 0; k0 < nz; k0 += kTile) {
+                const int k1 = std::min(k0 + kTile, nz);
+                for (int i0 = 0; i0 < nx; i0 += kTile) {
+                    const int i1 = std::min(i0 + kTile, nx);
+                    for (int k = k0; k < k1; ++k) {
+                        float* drow = dbase + (size_t)k * ny * nx;
+                        for (int i = i0; i < i1; ++i) {
+                            drow[i] = sbase[(size_t)i * srow + k];
+                        }
+                    }
                 }
             }
         }

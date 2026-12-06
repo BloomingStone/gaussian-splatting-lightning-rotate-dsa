@@ -1,6 +1,10 @@
 {
   "out": "outputs/cpp_xray_gs_stage1",
-  "items": ["png2d", "volume3d", "label3d"],
+  "items": [
+    "png2d",
+    "volume3d",
+    "label3d"
+  ],
   "cams": "all",
   "threshold": 0.0344
 }

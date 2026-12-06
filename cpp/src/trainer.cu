@@ -2,6 +2,7 @@
 #include "xray_gs/trainer.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -73,6 +74,9 @@ std::vector<int> read_i32(const std::string& p, size_t n) {
 
 std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
                                        bool verbose) {
+    using Clock = std::chrono::steady_clock;
+    const auto t_begin = Clock::now();
+
     TrainPackage pkg = load_train_package(dir);
     const int N = n_steps > 0 ? std::min(n_steps, pkg.n_steps) : pkg.n_steps;
     if (N <= 0) throw std::runtime_error("n_steps <= 0");
@@ -176,6 +180,16 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
 
     std::vector<TrainStepLog> log;
     log.reserve((size_t)N);
+
+    // 计时：setup（读包 + 上传）与 step 循环分开；前 kWarm 步单独算，
+    // 便于和 python 侧口径一致（排除各种惰性初始化）。
+    const int kWarm = std::min(10, N);
+    const auto t_loop0 = Clock::now();
+    auto secs = [](Clock::time_point a, Clock::time_point b) {
+        return std::chrono::duration<double>(b - a).count();
+    };
+    const double setup_s = secs(t_begin, t_loop0);
+    double warm_s = 0.0;
 
     for (int step = 1; step <= N; ++step) {
         const Camera& cam = pkg.cameras.at((size_t)order[(size_t)step - 1]);
@@ -453,6 +467,22 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
                         e.loss, e.gray, e.ssim, e.n_gauss);
             std::fflush(stdout);
         }
+        if (step == kWarm) warm_s = secs(t_loop0, Clock::now());
+    }
+
+    {
+        const auto t_loop1 = Clock::now();
+        const double loop_s = secs(t_loop0, t_loop1);
+        const int n_steady = N - kWarm;
+        std::printf("耗时: setup %.2f s | 训练 %.2f s = %.2f ms/step"
+                    " (steps=%d)\n",
+                    setup_s, loop_s, 1000.0 * loop_s / (double)N, N);
+        if (n_steady > 0) {
+            std::printf("      前 %d 步 %.2f ms/step | 稳态 %d 步 %.2f ms/step\n",
+                        kWarm, 1000.0 * warm_s / (double)kWarm, n_steady,
+                        1000.0 * (loop_s - warm_s) / (double)n_steady);
+        }
+        std::fflush(stdout);
     }
     // 落盘「训练后形变场」的某个相机输出（设 XGS_DUMP_DIR 才落盘）
     if (const char* dd = std::getenv("XGS_DUMP_DIR")) {

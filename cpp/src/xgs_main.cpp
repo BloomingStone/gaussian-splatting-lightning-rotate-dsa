@@ -99,6 +99,7 @@ struct ExportCfg {
     std::vector<float> times, phases;
     std::vector<int> cams;   // 空表示全部
     float threshold = 0.0344f;
+    bool compress = true;    // 3D 写 .nii.gz（false -> .nii，快很多）
 };
 
 static ExportCfg load_export_cfg(const std::string& path) {
@@ -135,6 +136,7 @@ static ExportCfg load_export_cfg(const std::string& path) {
         }
     }
     c.threshold = J.value("threshold", 0.0344f);
+    c.compress = J.value("compress", true);
     return c;
 }
 
@@ -273,9 +275,10 @@ int main(int argc, char** argv) {
                 if (want_vol || want_lab) {
                     const float tv = t >= 0.f ? t : pipe.eval_time();
                     const float pv = p >= 0.f ? p : pipe.eval_phase();
+                    const std::string ext = c.compress ? ".nii.gz" : ".nii";
                     Pipeline::Volume v = pipe.extract_volume(tv, pv);
                     if (want_vol) {
-                        const std::string vp = vdir + "/density_" + tag + ".nii.gz";
+                        const std::string vp = vdir + "/density_" + tag + ext;
                         if (!write_nifti(vp, v.data.data(), v.shape, pipe.affine(),
                                           false)) {
                             std::fprintf(stderr, "写 %s 失败\n", vp.c_str());
@@ -290,7 +293,7 @@ int main(int argc, char** argv) {
                             lab[i] = v.data[i] > c.threshold ? 1 : 0;
                             npos += lab[i];
                         }
-                        const std::string lp = vdir + "/label_" + tag + ".nii.gz";
+                        const std::string lp = vdir + "/label_" + tag + ext;
                         if (!write_nifti(lp, lab.data(), v.shape, pipe.affine(),
                                           true)) {
                             std::fprintf(stderr, "写 %s 失败\n", lp.c_str());

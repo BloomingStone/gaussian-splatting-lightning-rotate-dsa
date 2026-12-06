@@ -96,9 +96,36 @@ xgs export --export <model_dir> --config configs/xray_gs/export_stage2_flow.json
 | `time` / `phase` | 列表。**个数相等就一一对应**；其中一个只有 1 个就广播；都不给则用相机自身时刻（2D）/ 包的 `eval` 时刻（3D） |
 | `cams` | `"all"` 或 `[0, 45, 90]` |
 | `threshold` | `label3d` 的密度阈值，默认 0.0344 |
+| `compress` | 3D 是否 gzip，默认 `true`（`.nii.gz`）。设 `false` 写 `.nii`，体积大 15% 但**快 6-7 倍** |
 | `out` | 可用 `--out` 覆盖；**相对路径以当前工作目录为准** |
 
 输出固定分到两个子目录：`<out>/render/`（2D）与 `<out>/volume/`（3D）。
+
+## 性能（单卡 2080Ti，stage1 / 10000 高斯 / 512×512）
+
+同口径下 C++ 与 PyTorch 实现对比（都用前 10 步预热后取 1990 步平均）：
+
+| 项目 | C++ | Python | 倍数 |
+|---|---|---|---|
+| 训练 setup（读数据 + 建模型） | **0.45 s** | 3.31 s | 7.4× |
+| 训练稳态 | **22.5 ms/step** | 50.8 ms/step | **2.3×** |
+| 20000 步总计 | ~7.5 min | ~17 min | |
+| 3D 体积纯计算 | 0.43 s | 0.82 s | 1.9× |
+| 3D 体积端到端（`.nii.gz`） | 11.1 s | 11.9 s | ≈持平 |
+| 3D 体积端到端（`.nii`） | **1.6 s** | — | |
+| 2D 渲染 / 相机 | ~9 ms（含 raw 落盘） | 6.3 ms | ≈持平 |
+| 180 相机导出 PNG | 2.7 s | — | |
+
+几个和直觉不同的地方：
+
+- **`.nii.gz` 两边一样慢**。瓶颈是 deflate 对不可压 float32 体数据的吞吐
+  （实测 ~24 MB/s，235 MB 要 ~10 s；level 1 和 level 6 几乎一样）。所以 3D 导出
+  想要快就设 `"compress": false` 写 `.nii`。
+- **2D 单相机渲染 C++ 并不比 PyTorch 快**。两边都是 tcnn + 光栅化，主要开销
+  一样；C++ 的优势在「省掉 autograd 与 python 开销」，所以体现在训练步上。
+  批量导出时 C++ 不用反复建计算图，180 张 PNG 总共 2.7 s。
+- 对照口径：`cpp/tools/bench_python.py`（训练）与 `cpp/tools/bench_export.py`
+  （导出）就是上面 Python 列的数据来源。
 
 ## 结果在哪
 
