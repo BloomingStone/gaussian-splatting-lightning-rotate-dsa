@@ -1,7 +1,7 @@
 # xray_gs C++（torch-free 实现）
 
 Python `xray_gs` 的纯 C++/CUDA 重写：**从零训练** X-ray 4D Gaussian，
-输出 3D 密度体（NIfTI）与 2D 投影（PGM / float32）。
+输出 3D 密度体（NIfTI）与 2D 投影（PNG / float32）。
 
 不依赖 PyTorch；形变场（tiny-cuda-nn）、光栅化、体素化、反向传播、densify、
 Adam 全部自研或 vendored 源码编译。
@@ -61,6 +61,7 @@ rm -f /tmp/cpp_s2/{ast_noise,depth_perms,py_loss}.bin
 
 ```
 xgs info     --export DIR                                     # 打印包内容
+xgs export   --export DIR --config FILE.json [--out DIR]      # 配置驱动的批量导出
 xgs extract  --export DIR --out DIR  [--time T] [--phase P] [--threshold X]
 xgs render   --export DIR --out DIR  [--cam N|all] [--time T] [--phase P] [--raw]
 xgs volume   --export DIR --out FILE [--time T] [--phase P]      # 裸 float32
@@ -70,46 +71,48 @@ xgs train    --export TRAIN_DIR [--steps N]
 `--time` / `--phase` 传负数时用相机自己的时刻（4D 序列每个投影时刻不同，
 统一用包的 `eval.time` 会让除首帧外的相机 PSNR 从 66 dB 掉到 36~42 dB）。
 
+### 导出项由配置决定
+
+日常用得最多的是 `export`：一份 JSON 决定「导什么、导哪些时刻」——
+
+```json
+{
+  "out": "outputs/cpp_xray_gs_stage2",
+  "items": ["png2d", "volume3d", "label3d"],
+  "time":  [0.05, 0.5, 0.95],
+  "phase": [0.05, 0.5, 0.95],
+  "cams": "all",
+  "threshold": 0.0344
+}
+```
+
+```bash
+xgs export --export <model_dir> --config configs/xray_gs/export_stage2_flow.json
+```
+
+| 字段 | 说明 |
+|---|---|
+| `items` | `png2d`（8bit PNG）/ `raw2d`（float32 `.bin`，做 PSNR 用）/ `volume3d` / `label3d`；默认前 3 个 |
+| `time` / `phase` | 列表。**个数相等就一一对应**；其中一个只有 1 个就广播；都不给则用相机自身时刻（2D）/ 包的 `eval` 时刻（3D） |
+| `cams` | `"all"` 或 `[0, 45, 90]` |
+| `threshold` | `label3d` 的密度阈值，默认 0.0344 |
+| `out` | 可用 `--out` 覆盖；**相对路径以当前工作目录为准** |
+
+输出固定分到两个子目录：`<out>/render/`（2D）与 `<out>/volume/`（3D）。
+
 ## 结果在哪
 
 | 内容 | 路径 | 说明 |
 |---|---|---|
 | 训练好的模型包 | `<export>/trained/model.json` + `tensors.bin` | `train` 结束自动写，可直接喂 `extract` / `render` |
-| 3D 密度体 | `<out>/density_t{T}_p{P}.nii.gz` | float32；spacing 取自仿射 |
-| 3D 分割 label | `<out>/label_t{T}_p{P}.nii.gz` | `density > 0.0344` 的二值掩膜 |
-| 2D 投影（人眼看） | `<out>/render_cam{NNNN}_t{T}_p{P}.pgm` | 8bit，**逐图 min-max 归一化** |
-| 2D 投影（做定量） | 同上加 `--raw` → `*.bin` | float32 原始灰度，算 PSNR/L1 必须用这个 |
+| 3D 密度体 | `<out>/volume/density_t{T}_p{P}.nii.gz` | float32；spacing 取自仿射 |
+| 3D 分割 label | `<out>/volume/label_t{T}_p{P}.nii.gz` | `density > 0.0344` 的二值掩膜 |
+| 2D 投影（人眼看） | `<out>/render/render_cam{NNNN}_t{T}_p{P}.png` | 8bit 灰度，**逐图 min-max 归一化** |
+| 2D 投影（做定量） | 同上，`items` 加 `raw2d` → `*.bin` | float32 原始灰度，算 PSNR/L1 必须用这个 |
 | 逐 step loss | `<export>/cpp_loss.bin` | float32，每步 `loss, gray, ssim` |
 
-> **PGM 不能用来算 PSNR**：`write_pgm` 对每张图单独做 min-max 归一化，
-> 绝对强度被丢掉了。定量请用 `--raw`。
-
-### 关于 PGM
-
-PGM（Portable GrayMap）是 netpbm 家族里最简单的灰度图格式，纯二进制、无压缩，
-头是 ASCII：
-
-```
-P5\n512 512\n255\n<512*512 个字节的像素>
-```
-
-选它是因为写它只要 10 行代码、不引第三方库。缺点是：**大部分看图软件、浏览器、
-VS Code 预览都不认**。
-
-想用眼睛看的话，任选一种：
-
-```bash
-# 1) 转 PNG（推荐，tools/make_report.py 会自动做）
-python cpp/tools/make_report.py --render-dir <out> --out <out>   # -> <out>/render/png/
-
-# 2) 系统工具
-transfertorgb.py -png <out>/render_cam0000_t0.000_p0.000.pgm   # netpbm 包
-pnmtopng <out>/render_cam0000_t0.000_p0.000.pgm > a.png        # netpbm 包
-convert  <out>/render_cam0000_t0.000_p0.000.pgm a.png          # ImageMagick
-
-# 3) 一行 Python
-python -c "import imageio.v3 as i; i.imwrite('a.png', i.imread('x.pgm'))"
-```
+> **PNG 不能用来算 PSNR**：为了让图好看，写 PNG 时对每张图单独做了 min-max
+> 归一化，绝对强度被丢掉了。定量请用 `raw2d`。
 
 现成的结果可以直接去看，两个目录结构一样：
 
@@ -118,7 +121,7 @@ outputs/cpp_xray_gs_stage1/   # stage1：静态 3D 重建
 outputs/cpp_xray_gs_stage2/   # stage2：造影剂流动（volume/mip_strip.png 最直观）
 ├── model/     # 训练好的模型包（可再喂 extract/render）
 ├── volume/    # density / label NIfTI + 三视图 MIP png
-├── render/    # 逐相机 PGM + png/ + grid 拼图
+├── render/    # 逐相机 PNG + grid 拼图
 ├── train.log
 └── README.md  # 这个 case 的具体数字与看图指引
 ```
@@ -147,7 +150,7 @@ outputs/cpp_xray_gs_stage2/   # stage2：造影剂流动（volume/mip_strip.png 
                                  │
                     ┌────────────┴────────────┐
                     ▼                         ▼
-             NIfTI / float32 volume      PGM / float32 image
+             NIfTI / float32 volume      PNG / float32 image
 ```
 
 | 模块 | 文件 | 职责 |

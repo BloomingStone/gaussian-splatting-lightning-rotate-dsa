@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
-"""把 C++ 的输出整理成一眼能看的 PNG 报告。
+"""把 `xgs export` 的输出整理成一眼能看的 PNG 报告。
 
-生成三样东西（都写到 ``--out``）：
+`xgs export` 已经直接写 PNG 了，所以这里只做「拼图」和「MIP」：
 
-1. ``grid_render_vs_gt.png``  —— 渲染 vs GT 的对照拼图（可选，需要 ``--gt-bin``）
-2. ``grid_render.png``        —— 只看渲染的拼图
-3. ``mip_axial.png`` / ``mip_coronal.png`` / ``mip_sagittal.png`` —— 3D 体积的 MIP
+1. ``render/grid_render.png``        —— 渲染拼图
+   - 每个相机只渲自己时刻 → 一行多列，不同相机
+   - 有多个时刻           → 一行一个时刻，列是同一批相机
+2. ``render/grid_render_vs_gt.png``  —— 上排 GT / 下排渲染
+   （只在「每个相机各自时刻」时才有意义，因为 GT 是各相机自己时刻的图）
+3. ``volume/mip_*.png``              —— 三个方向的最大密度投影
+4. ``volume/mip_strip.png``          —— 行=三向 MIP，列=多个时刻（看 flow / 运动）
 
 用法：
 
-    python tools/make_report.py \
-        --render-dir outputs/cpp_xray_gs_stage1/render \
-        --volume     outputs/cpp_xray_gs_stage1/volume/density_t0.500_p0.000.nii.gz \
-        --gt-bin     /tmp/cpp_full/gt_cams.bin --cam-offset 40 \
-        --out        outputs/cpp_xray_gs_stage1
+    python tools/make_report.py --out outputs/cpp_xray_gs_stage1 \
+        [--render-dir <out>/render] [--volume <out>/volume/density_*.nii.gz] \
+        [--gt-bin /tmp/cpp_full/gt_cams.bin]
 
-``--cam-offset`` 是 ``train_idx = model_idx - offset`` 的偏移。``model.json`` 的
-``cameras`` 是全部相机（含 eval），``train.json`` 只有训练相机且顺序不同，
-实测 offset = 40 —— 不给 offset 时会自动按 ``camera_center`` 最近邻推算。
+`--volume` / `--volume-strip` 不给时会自动扫 ``<out>/volume/density_*.nii.gz``。
 """
 from __future__ import annotations
 
@@ -25,25 +25,11 @@ import argparse
 import glob
 import os
 import re
+from collections import defaultdict
 
 import numpy as np
 
-PATCH = re.compile(r"render_cam(\d+)_t([\d.]+)_p([\d.]+)\.pgm$")
-
-
-def read_pgm(path: str) -> np.ndarray:
-    """读 P5 PGM（跳过可能存在的 # 注释行）。"""
-    with open(path, "rb") as f:
-        if f.readline().strip() != b"P5":
-            raise ValueError(f"{path} 不是 P5 PGM")
-        line = f.readline()
-        while line.startswith(b"#"):
-            line = f.readline()
-        w, h = map(int, line.split())
-        f.readline()  # maxval
-        off = f.tell()
-        data = f.read()
-    return np.frombuffer(data, dtype=np.uint8).reshape(h, w)
+PATCH = re.compile(r"render_cam(\d+)_t([\d.]+)_p([\d.]+)\.png$")
 
 
 def norm8(x: np.ndarray) -> np.ndarray:
@@ -60,114 +46,115 @@ def mip(vol: np.ndarray, axis: int) -> np.ndarray:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--render-dir", required=True)
-    ap.add_argument("--volume", default="")
-    ap.add_argument("--volume-strip", nargs="*", default=[],
-                    help="多个时刻的体积（按顺序）；会额外生成\n"
-                         "volume/mip_strip.png（行=三向 MIP，列=时刻）")
-    ap.add_argument("--gt-bin", default="", help="训练包的 gt_cams.bin（float32, [N,H,W]）")
-    ap.add_argument("--cam-offset", type=int, default=None,
-                    help="train_idx = model_idx - offset；不给则按 GT 数量猜")
-    ap.add_argument("--n-col", type=int, default=6)
-    ap.add_argument("--n-row", type=int, default=3)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--render-dir", default="", help="默认 <out>/render")
+    ap.add_argument("--volume", default="", help="单张 MIP 用的体积（默认自动挑中间一个）")
+    ap.add_argument("--volume-strip", nargs="*", default=[], help="多时刻体积")
+    ap.add_argument("--gt-bin", default="", help="训练包的 gt_cams.bin（float32 [N,H,W]）")
+    ap.add_argument("--cam-offset", type=int, default=None,
+                    help="train_idx = model_idx - offset；默认按 GT 数推算")
+    ap.add_argument("--n-col", type=int, default=6)
     args = ap.parse_args()
 
     import imageio.v3 as iio
 
-    files = {}
-    for p in sorted(glob.glob(os.path.join(args.render_dir, "*.pgm"))):
+    rdir = args.render_dir or os.path.join(args.out, "render")
+    vdir = os.path.join(args.out, "volume")
+
+    # ---------- 2D ----------
+    groups: dict[tuple[str, str], dict[int, str]] = defaultdict(dict)
+    for p in sorted(glob.glob(os.path.join(rdir, "*.png"))):
         m = PATCH.search(os.path.basename(p))
         if m:
-            files[int(m.group(1))] = p
-    if not files:
-        raise SystemExit(f"{args.render_dir} 里没有 render_cam*.pgm")
-    ids = sorted(files)
-    print(f"找到 {len(ids)} 张渲染图")
+            groups[(m.group(2), m.group(3))][int(m.group(1))] = p
 
-    need = args.n_col * args.n_row
-    picks = [ids[int(round(i * (len(ids) - 1) / max(need - 1, 1)))] for i in range(need)]
+    if groups:
+        n_cams = max(max(g) for g in groups.values()) + 1
+        tags = sorted(groups, key=lambda t: (float(t[0]), float(t[1])))
+        per_cam = len(tags) >= n_cams
+        print(f"2D: {sum(len(g) for g in groups.values())} 张 / "
+              f"{len(tags)} 个时刻标签 / {n_cams} 个相机"
+              f"  -> {'每相机各自时刻' if per_cam else '固定时刻'}")
 
-    # ---- 渲染 vs GT 对照 ----
-    if args.gt_bin and os.path.exists(args.gt_bin):
-        gt = np.fromfile(args.gt_bin, dtype=np.float32)
-        first = read_pgm(files[picks[0]])
-        h, w = first.shape
-        gt = gt.reshape(-1, h, w)
-        offset = args.cam_offset
-        if offset is None:
-            offset = len(picks) and (picks[0] - 0)
-            # model.json 相机 = 全部；GT 只有训练相机 → offset = 总数 - GT 数
-            offset = (max(ids) + 1) - gt.shape[0]
-        top, bot = [], []
-        for cid in picks:
-            ti = cid - offset
-            r = read_pgm(files[cid]).astype(np.float64) / 255.0
-            if 0 <= ti < gt.shape[0]:
-                g = norm8(gt[ti]).astype(np.float64) / 255.0
-                l1 = np.abs(r - g).mean()
-                psnr = 10 * np.log10(1.0 / max(((r - g) ** 2).mean(), 1e-12))
-                print(f"  cam {cid:3d} (train {ti:3d})  L1={l1:.5f}  PSNR(norm)={psnr:.2f} dB")
-                top.append(norm8(gt[ti]))
-            else:
-                top.append(np.zeros((h, w), np.uint8))
-            bot.append(read_pgm(files[cid]))
-        cmp_img = np.vstack([np.hstack(top), np.hstack(bot)])
-        path = os.path.join(args.out, "render", "grid_render_vs_gt.png")
-        iio.imwrite(path, cmp_img)
-        print(f"写出 {path}  （上=GT，下=渲染）")
+        if per_cam:
+            cams = sorted({c for g in groups.values() for c in g})
+            picks = [groups[next(t for t in tags if c in groups[t])][c]
+                     for c in cams]
+        else:
+            cams = sorted(set.intersection(*[set(g) for g in groups.values()]))
+            picks = [groups[tags[0]][c] for c in cams]
+        idx = [int(round(i * (len(picks) - 1) / max(args.n_col - 1, 1)))
+               for i in range(args.n_col)]
 
-    # ---- 只看渲染 ----
-    rows = [np.hstack([read_pgm(files[c]) for c in picks[r * args.n_col:(r + 1) * args.n_col]])
-            for r in range(args.n_row)]
-    path = os.path.join(args.out, "render", "grid_render.png")
-    iio.imwrite(path, np.vstack(rows))
-    print(f"写出 {path}")
+        if per_cam:
+            iio.imwrite(os.path.join(rdir, "grid_render.png"),
+                        np.hstack([iio.imread(picks[i]) for i in idx]))
+            print("写出 render/grid_render.png（一行多列，不同相机）")
+        else:
+            sub = [cams[i] for i in idx]
+            rows = [np.hstack([iio.imread(groups[t][c]) for c in sub]) for t in tags]
+            iio.imwrite(os.path.join(rdir, "grid_render.png"), np.vstack(rows))
+            print(f"写出 render/grid_render.png（{len(tags)} 行=时刻 x "
+                  f"{len(sub)} 列=相机）")
 
-    # ---- 逐张 PGM -> PNG（PGM 这种格式大部分看图软件不认）----
-    png_dir = os.path.join(args.render_dir, "png")
-    os.makedirs(png_dir, exist_ok=True)
-    for cid in ids:
-        stem = os.path.splitext(os.path.basename(files[cid]))[0]
-        iio.imwrite(os.path.join(png_dir, stem + ".png"), read_pgm(files[cid]))
-    print(f"写出 {png_dir}/  ({len(ids)} 张 PNG)")
+        if args.gt_bin and os.path.exists(args.gt_bin) and per_cam:
+            first = iio.imread(picks[0])
+            gt = np.fromfile(args.gt_bin, dtype=np.float32).reshape(-1, *first.shape)
+            offset = args.cam_offset if args.cam_offset is not None else n_cams - gt.shape[0]
+            top, bot = [], []
+            for i in idx:
+                cid = int(PATCH.search(os.path.basename(picks[i])).group(1))
+                ti = cid - offset
+                if 0 <= ti < gt.shape[0]:
+                    r = iio.imread(picks[i]).astype(np.float64) / 255.0
+                    g = norm8(gt[ti]).astype(np.float64) / 255.0
+                    top.append(norm8(gt[ti]))
+                    print(f"  cam {cid:3d}(train {ti:3d}) L1={np.abs(r-g).mean():.5f}"
+                          f"  PSNR(norm)={10*np.log10(1/max(((r-g)**2).mean(),1e-12)):.2f} dB")
+                else:
+                    top.append(np.zeros(first.shape, np.uint8))
+                bot.append(iio.imread(picks[i]))
+            iio.imwrite(os.path.join(rdir, "grid_render_vs_gt.png"),
+                        np.vstack([np.hstack(top), np.hstack(bot)]))
+            print("写出 render/grid_render_vs_gt.png（上=GT，下=渲染）")
+        elif args.gt_bin:
+            print("跳过 GT 对照：多时刻导出时渲染时刻与 GT 不一致")
 
-    # ---- 多时刻体积拼图（看 flow / 运动）----
-    if args.volume_strip:
-        import nibabel as nib
+    # ---------- 3D ----------
+    if not args.volume_strip:
+        args.volume_strip = sorted(glob.glob(os.path.join(vdir, "density_*.nii.gz")))
+    if not args.volume and args.volume_strip:
+        args.volume = args.volume_strip[len(args.volume_strip) // 2]
+    if not args.volume:
+        return
 
+    import nibabel as nib
+
+    vol = np.asarray(nib.load(args.volume).dataobj, dtype=np.float32)
+    print(f"体积 {vol.shape}  min={vol.min():.4f} max={vol.max():.4f} "
+          f"mean={vol.mean():.6f}  非零={(vol > 0).mean()*100:.2f}%")
+    for name, ax in (("axial", 2), ("coronal", 1), ("sagittal", 0)):
+        iio.imwrite(os.path.join(vdir, f"mip_{name}.png"), norm8(mip(vol, ax)))
+        print(f"写出 volume/mip_{name}.png")
+
+    if len(args.volume_strip) > 1:
         vols = [np.asarray(nib.load(p).dataobj, dtype=np.float32)
                 for p in args.volume_strip]
-        rows = []
-        for name, ax in (("axial", 2), ("coronal", 1), ("sagittal", 0)):
-            rows.append(np.hstack([norm8(mip(v, ax)) for v in vols]))
-        # 三个方向的 MIP 宽高不一样（512x512 / 512x224 / 512x224），右侧补黑
+        rows = [np.hstack([norm8(mip(v, ax)) for v in vols])
+                for ax in (2, 1, 0)]
+        # 三向 MIP 宽高不同（512x512 / 512x224 / 512x224），右侧补黑
         wmax = max(r.shape[1] for r in rows)
         rows = [np.pad(r, ((0, 0), (0, wmax - r.shape[1])), constant_values=0)
                 for r in rows]
-        p = os.path.join(args.out, "volume", "mip_strip.png")
-        iio.imwrite(p, np.vstack(rows))
-        print(f"写出 {p}  （行=axial/coronal/sagittal，列={len(vols)} 个时刻）")
+        iio.imwrite(os.path.join(vdir, "mip_strip.png"), np.vstack(rows))
+        print(f"写出 volume/mip_strip.png（行=axial/coronal/sagittal，"
+              f"列={len(vols)} 个时刻）")
         for i in range(len(vols)):
             for j in range(i + 1, len(vols)):
                 a, b = vols[i].ravel(), vols[j].ravel()
-                print(f"  t#{i} vs t#{j}: relL2={np.linalg.norm(a-b)/max(np.linalg.norm(a),1e-9):.4f} "
-                      f"corr={np.corrcoef(a, b)[0,1]:.4f}")
-
-    # ---- 3D MIP ----
-    if not args.volume:
-        return
-    import nibabel as nib
-
-    img = nib.load(args.volume)
-    vol = np.asarray(img.dataobj, dtype=np.float32)  # (i, j, k)
-    fg = vol > 0
-    print(f"体积 {vol.shape}  min={vol.min():.4f} max={vol.max():.4f} "
-          f"mean={vol.mean():.6f}  非零={fg.mean()*100:.2f}%")
-    for name, ax in (("axial", 2), ("coronal", 1), ("sagittal", 0)):
-        p = os.path.join(args.out, "volume", f"mip_{name}.png")
-        iio.imwrite(p, norm8(mip(vol, ax)))
-        print(f"写出 {p}")
+                print(f"  t#{i} vs t#{j}: "
+                      f"relL2={np.linalg.norm(a-b)/max(np.linalg.norm(a),1e-9):.4f}"
+                      f"  corr={np.corrcoef(a, b)[0,1]:.4f}")
 
 
 if __name__ == "__main__":

@@ -61,7 +61,7 @@ $(BUILD)/%.o: %.cu
 # ---- 端到端 CLI ----
 xgs: $(BUILD)/xgs
 $(BUILD)/xgs: src/xgs_main.cpp src/pipeline.cu src/nifti.cpp src/model.cpp \
-              src/train_pkg.cpp src/trainer.cu src/camera.cpp \
+              src/train_pkg.cpp src/trainer.cu src/camera.cpp src/png.cpp \
               $(BUILD)/src/deform.o $(BUILD)/src/raster.o \
               $(BUILD)/src/voxel.o $(BUILD)/src/gaussians.o \
               $(BUILD)/src/densify.o $(BUILD)/src/loss.o \

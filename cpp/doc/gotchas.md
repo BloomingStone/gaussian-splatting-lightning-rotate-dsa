@@ -170,10 +170,14 @@ Density softplus 在 fast-math 下与 PyTorch 差 1 ULP，刚好跨过 `cull_thr
 训练内部用 `order[step-1]` **同时**索引 `pkg.cameras`（TrainPackage 的 140 个）
 和 `gt_cams`，所以训练本身是对的。
 
-## 15. PGM 不能用来算 PSNR
+## 15. 导出的 8bit 图不能用来算 PSNR
 
-`write_pgm` 对每张图做 min-max 归一化 → 8bit 输出丢掉了绝对强度。
-定量必须用 `render --raw`（float32 `.bin`）。
+写 PNG 时对每张图单独做了 min-max 归一化（不然 contrast 会很难看）→
+绝对强度丢掉了。定量必须用 `raw2d`（float32 `.bin`）。
+
+顺带：早期用的是 PGM（`P5\n<w> <h>\n255\n` + 原始字节），因为写它只要 10 行、
+不引第三方库。但大部分看图软件/浏览器/VS Code 预览都不认，后来改成直接用
+zlib 写 PNG（`src/png.cpp`，70 行），`-lz` 本来就链着了。
 
 ## 16. 训练包 GT 不能按 step 存
 
