@@ -19,7 +19,7 @@ segments
 !.vscode/settings.json
 
 data/
-data
+!/xray_gs/data/
 
 build/
 

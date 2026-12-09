@@ -53,15 +53,15 @@ def _is_frozen(freeze: set[str], prefix: str) -> bool:
 
 
 class Trainer:
-    def __init__(self, cfg: TrainConfig):
+    def __init__(self, cfg: TrainConfig, *, initial_points: np.ndarray | None = None):
         self.cfg = cfg
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.global_step = 0
         self._last_log = ""
-        self._build()
+        self._build(initial_points)
 
     # ------------------------------------------------------------------
-    def _build(self) -> None:
+    def _build(self, initial_points: np.ndarray | None = None) -> None:
         cfg = self.cfg
         torch.manual_seed(cfg.seed)
         np.random.seed(cfg.seed)
@@ -83,7 +83,9 @@ class Trainer:
             # init_from 只加载参数（step 归零），续训请用 resume=True
             self._load_checkpoint(cfg.init_from, resume=False)
         else:
-            xyz = random_point_cloud(self.meta, cfg.data.num_points, seed=0)
+            xyz = initial_points
+            if xyz is None:
+                xyz = random_point_cloud(self.meta, cfg.data.num_points, seed=0)
             self.gaussians.setup_from_pcd(xyz, init_scale=1.0)
             self.gaussians.to(self.device)
             self.gaussians.deforms_recorder.setup(self.gaussians.n_gaussians, self.device)

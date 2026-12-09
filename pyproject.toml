@@ -12,6 +12,9 @@ description = "静态 / 动态 X 射线高斯重建（去 Lightning 的精简实
 requires-python = ">=3.10"
 dependencies = ["monai"]
 
+[project.optional-dependencies]
+dicom = ["pydicom>=3"]
+
 [project.scripts]
 xray-gs = "xray_gs.cli:main"
 

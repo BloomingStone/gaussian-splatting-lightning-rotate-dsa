@@ -32,6 +32,17 @@ python tools/py_step10_train_pkg.py \
 
 `make run-train` 是 3+4 的快捷方式（`EXPORT_DIR` / `STEPS` 可覆盖）。
 
+### XA DICOM / RAW 输入
+
+C++ 训练包导出器复用 Python 数据加载器。设置 `data.data_dir` 指向含
+`rotate_dsa.dcm` 的序列目录。使用同目录 RAW 时设置 `data.read_raw: true`，
+也可以用 `data.raw_path` 指定文件。导出器读取 DICOM 头并把按 PNG 方式预处理、
+按 `XA_IMAGE_MODE` 定向的 RAW 灰度写入 `gt_cams.bin`，由 C++ 直接用于训练。
+
+复测时可加 `--reference-volume data/generated_test_data/final_test_data/LCA`，
+让初始高斯采样范围和 NIfTI 导出网格与该 PNG 数据一致。投影相机仍取自 XA DICOM。
+`--no-train --keep-ast` 让 C++ 自行生成 AST 抖动和深度正则采样。
+
 ### stage2（造影剂流动，乘法 flow）
 
 stage1 收敛后，冻结高斯和 motion 分支，只用 stage1 的模型包初始化再训 flow：

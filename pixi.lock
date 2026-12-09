@@ -5023,6 +5023,7 @@ packages:
   name: xray-gs
   requires_dist:
   - monai
+  - pydicom>=3 ; extra == 'dicom'
   requires_python: '>=3.10'
 - pypi: git+https://github.com/NVlabs/tiny-cuda-nn.git?subdirectory=bindings%2Ftorch&rev=68d4f0f1f81fa9085fff66077d9966c8323095bc#68d4f0f1f81fa9085fff66077d9966c8323095bc
   name: tinycudann

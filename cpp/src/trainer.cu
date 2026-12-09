@@ -198,7 +198,7 @@ std::vector<TrainStepLog> run_training(const std::string& dir, int n_steps,
         // 1) AST 自适应时间抖动（python：time/phase 都加同一个标量噪声）
         static unsigned long long rng_state = 0x243F6A8885A308D3ull;
         float t_q = (float)cam.time, p_q = (float)cam.phase;
-        if (pkg.use_ast && (size_t)(step - 1) < ast_noise.size()) {
+        if (pkg.use_ast) {
             const float frac = std::min(1.f, (float)step / pkg.smooth_term_max_steps);
             const float lin = 0.1f * (1.f - frac) + 1e-15f * frac;
             const int L = pkg.train_set_length > 0 ? pkg.train_set_length : 1;

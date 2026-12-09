@@ -93,10 +93,50 @@ pixi run python -m xray_gs viewer --config configs/xray_gs/stage1.yaml \
 <data_dir>/
 ├── rotate_dsa.json          # C 臂几何 + 旋转参数 + 逐帧 time/phase
 ├── coronary_label.nii.gz    # 3D 血管标签（评估用）
-├── frame_*/                 # 投影帧（PNG/TIFF）
+├── rotate_dsa/              # 按文件名排序的投影帧（PNG 或 DICOM）
+├── label/                   # 可选：投影帧的 PNG 掩码
 └── grid/                    # 可选：多视角 x 多相位验证集
     └── frame_000_phase_0.000/ ...
 ```
+
+由于 XA C-arm 成像与重建使用的透视相机几何约定不同，`XA_IMAGE_MODE` 默认开启。
+加载时，训练和验证的投影图像及对应二维掩码都会沿图像竖直轴左右镜像。
+如果图像已按透视相机的约定存储，在训练和评估命令前加上 `XA_IMAGE_MODE=0`。
+
+DICOM 输入可通过 `pip install -e '.[dicom]'` 安装解码依赖。使用逐帧文件时，每个
+`.dcm` 或 `.dicom` 对应一张灰度投影，文件名顺序应与相机元数据一致。目录中有 PNG 时优先使用 PNG。
+
+对于 `data/generated_test_data/simulated_xa`，将 `data.data_dir` 指向其 `LCA` 或
+`RCA` 子目录。加载器从 `rotate_dsa.dcm` 读取多帧投影时间、机架角度和探测器几何。
+直接使用后半段造影帧，保留背景和原始灰度方向。没有 `grid/` 时，使用同一序列中的留出帧做验证。
+
+在后半段等距抽帧，用灰度的第 0.1 和 99.9 百分位估计黑白参考点，全序列共用同一组参考值。
+归一化透射强度 `I` 再映射为 `I ** alpha`，等价于将 `I = exp(-τ)` 中的光学厚度
+`τ` 乘以 `alpha`。可通过 `data.xa_intensity_alpha` 调整，默认 `0.4`。
+设为 `auto` 时，从采样帧中央区域的灰度直方图估计主峰，避开接近黑白端点的像素。
+自动模式将主峰映射到约 `0.35`，把计算出的 `alpha` 限制在 `[0.15, 3.0]`，无明显主峰时
+使用 `0.4`。同一序列的全部帧共用估计值。
+模拟数据生成时先计算 `exp(-0.9 * raw)`，再用分位数插值映射为 16 位灰度。
+生成器未在 DICOM 中保存插值表，因此加载时采用上述近似标定。
+
+心率取同目录 `EXG.txt` 或 `ECG.txt` 中有效 `nHeartRate` 记录的中位数。首个造影帧设为
+`time_s = 0` 和 `phase = 0`，后续相位为 `(time_s * bpm / 60) % 1`。多帧示例采用
+PA 相机约定，并以等中心视野初始化重建体积。
+
+可从 XA 的 RAW 文件按模拟器导出 PNG 的方式生成训练灰度。在 YAML 中设置：
+
+```yaml
+data:
+  data_dir: data/generated_test_data/simulated_xa/LCA
+  read_raw: true
+  raw_path: data/generated_test_data/simulated_xa/LCA/rotate_dsa.raw
+```
+
+`raw_path` 相对于运行目录解析，省略时使用 `data_dir/rotate_dsa.raw`。RAW 是无头的小端
+float32，按帧、行、列连续存储，接受仅含造影帧的文件或与 DICOM 帧数相同的文件。
+开启后只读取 DICOM 头部，帧时序、相位、几何和镜像约定沿用 XA 加载路径。作为临时修正，
+RAW 先经过 `exp(-τ)` 和 `gamma=0.1`，再用完整造影序列的第 0.01 和 99.9 百分位
+归一化并量化到 8 位。训练和 2D 验证使用预处理后的灰度，`xa_intensity_alpha` 仅用于 DICOM 像素。
 
 `DataConfig` 关键项：
 

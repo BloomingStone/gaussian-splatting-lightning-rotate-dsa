@@ -75,6 +75,15 @@ class DataConfig:
     num_points: int = 10_000
     """随机点云初始化的高斯数量。"""
 
+    xa_intensity_alpha: float | str = 0.4
+    """多帧 XA 的光学厚度缩放因子，或 "auto"（用序列灰度峰估计）。"""
+
+    read_raw: bool = False
+    """使用 XA DICOM 元数据和按 PNG 方式预处理的 RAW 图像。"""
+
+    raw_path: str | None = None
+    """RAW 文件路径。默认使用 data_dir 下的 rotate_dsa.raw。"""
+
 
 # ---------------------------------------------------------------------------
 # 形变场（hash-grid + 时间/相位编码；motion + 可选 flow）

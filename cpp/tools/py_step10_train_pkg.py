@@ -8,9 +8,7 @@
   init_gauss.bin 初始高斯 raw 参数（means/scales/rotations/density）
   py_loss.bin   PyTorch 每步的 total / gray / ssim（N×3 float32）
 
-为了能逐项对齐，默认关掉这几项（C++ 侧对应地先不实现）：
-  - depth 正则（w_depth_conc / w_depth_scale 置 0）
-  - 自适应时间抖动 AST（enable_ast=False）
+可通过 --no-depth 关闭深度正则，通过 --keep-ast 保留自适应时间抖动。
 
 用法：
     python cpp/tools/py_step10_train_pkg.py \
@@ -22,6 +20,7 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -30,6 +29,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, REPO)
 
 from xray_gs.config import load_config  # noqa: E402
+from xray_gs.data.cloud import random_point_cloud  # noqa: E402
+from xray_gs.data.meta import load_meta  # noqa: E402
 import xray_gs.trainer as trainer_mod  # noqa: E402
 from xray_gs.trainer import Trainer  # noqa: E402
 
@@ -127,6 +128,8 @@ def main() -> int:
                     help="只导出训练包，不跑 python 训练（C++ 侧会自行生成 "
                          "depth_conc 采样与 AST 噪声）")
     ap.add_argument("--keep-ast", action="store_true", help="保留 AST 抖动")
+    ap.add_argument("--reference-volume", metavar="DATA_DIR",
+                    help="从指定数据目录取初始高斯采样范围及体素导出网格")
     ap.add_argument("--init-from", default=None,
                     help="从 pytorch checkpoint 续训（推荐：这样两边从同一个非平凡状态"
                          "出发，densify 也能真实触发）")
@@ -160,7 +163,17 @@ def main() -> int:
     torch.manual_seed(cfg.seed)
     np.random.seed(cfg.seed)
 
-    tr = Trainer(cfg)
+    reference = None
+    initial_points = None
+    if args.reference_volume:
+        if cfg.init_from or args.gaussians_from:
+            ap.error("--reference-volume requires fresh Gaussian initialization")
+        reference = load_meta(args.reference_volume, label_3d_name=None)
+        initial_points = random_point_cloud(reference, cfg.data.num_points, seed=0)
+    tr = Trainer(cfg, initial_points=initial_points)
+    if reference is not None:
+        tr.meta.volume_size = reference.volume_size
+        tr.meta.centering_affine_dict[tr.meta.coronary_type] = reference.centering_affine
     n = tr.gaussians.n_gaussians
     print(f"n_gauss={n}  max_steps={cfg.max_steps}  "
           f"flow={cfg.deform.enable_flow}  mult={cfg.deform.flow_multiplicative}")
@@ -204,7 +217,7 @@ def main() -> int:
 
     # ---- 训练集相机 + 名称→下标 ----
     train_set = tr.train_loader.dataset
-    names = [p.name for p in train_set.image_paths]
+    names = train_set.image_names
     name2idx = {nm: i for i, nm in enumerate(names)}
     cams = [cam_to_json(c) for c in train_set.cameras]
     H = int(cams[0]["height"])
@@ -219,8 +232,9 @@ def main() -> int:
 
     def _perm_record(nn, **kw):
         out = _orig_randperm(nn, **kw)
-        _rec_perms.append(
-            out[:cfg.loss.depth_conc_sample].detach().cpu().numpy().astype(np.int32))
+        if kw.get("device") is not None:
+            _rec_perms.append(
+                out[:cfg.loss.depth_conc_sample].detach().cpu().numpy().astype(np.int32))
         return out
 
     _il.torch.randperm = _perm_record
@@ -241,7 +255,15 @@ def main() -> int:
     losses = np.zeros((cfg.max_steps, 3), dtype=np.float32)
     order = np.zeros(cfg.max_steps, dtype=np.int32)
     # GT 按**相机**存（每个训练相机一张图），避免 max_steps 张图撑爆内存/磁盘
-    gt_cams = np.zeros((len(cams), H, W), dtype=np.float32)
+    gt_cams = np.empty((len(cams), H, W), dtype=np.float32)
+    for i in range(len(cams)):
+        gt_cams[i] = train_set[i].image.gt_image[0].numpy()
+    if args.no_train:
+        # 保留 DataLoader 的随机顺序，只遍历索引。训练监督沿用共享加载器的灰度。
+        batches = torch.utils.data.DataLoader(range(len(cams)), batch_size=None,
+                                             shuffle=True, generator=tr.train_loader.generator)
+    else:
+        batches = tr.train_loader
 
     orig_compute = trainer_mod.compute_loss
 
@@ -262,14 +284,12 @@ def main() -> int:
     warm_up = cfg.deform_opt.warm_up
     step = 0
     while step < cfg.max_steps:
-        for item in tr.train_loader:
+        for item in batches:
             if step >= cfg.max_steps:
                 break
             step += 1
-            cam, img, _ = item
-            i = name2idx[img.image_name]
+            i = int(item) if args.no_train else name2idx[item.image.image_name]
             order[step - 1] = i
-            gt_cams[i] = img.gt_image[0].detach().cpu().numpy()
             tr.global_step = step
             if not args.no_train:
                 tr._train_step(step, item, cfg.deform_opt.enable_ast, ramp_steps,
@@ -289,14 +309,22 @@ def main() -> int:
         trainer_mod.torch.randn = _orig_randn
     ast_np = np.zeros(cfg.max_steps, dtype=np.float32)
     ast_np[:len(_rec_ast)] = np.asarray(_rec_ast[:cfg.max_steps], dtype=np.float32)
-    ast_np.tofile(os.path.join(args.out, "ast_noise.bin"))
+    ast_path = Path(args.out) / "ast_noise.bin"
+    if _rec_ast:
+        ast_np.tofile(ast_path)
+    else:
+        ast_path.unlink(missing_ok=True)
     print(f"AST 抖动记录: {len(_rec_ast)} 步")
     dm_ = min(cfg.loss.depth_conc_sample, n)
     perms_np = np.zeros((cfg.max_steps, dm_), dtype=np.int32)
     for k, pm in enumerate(_rec_perms[:cfg.max_steps]):
         perms_np[k, :min(dm_, len(pm))] = pm[:dm_]
     print(f"depth_conc 采样记录: {len(_rec_perms)} 步 x {dm_}")
-    perms_np.tofile(os.path.join(args.out, "depth_perms.bin"))
+    perms_path = Path(args.out) / "depth_perms.bin"
+    if not args.no_train and _rec_perms:
+        perms_np.tofile(perms_path)
+    else:
+        perms_path.unlink(missing_ok=True)
     order.tofile(os.path.join(args.out, "order.bin"))
     losses.tofile(os.path.join(args.out, "py_loss.bin"))
 

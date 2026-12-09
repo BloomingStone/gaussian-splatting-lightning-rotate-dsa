@@ -234,7 +234,9 @@ template<int CHANNELS> __global__ void rasterize_backward(
 
         // process gaussians in the current batch for this pixel
         int batch_size = min(BLOCK_SIZE, range.y - batch_start);
-        for (int t = 0; (t < batch_size) && !done; ++t) {
+        // Edge tiles may have a partially active warp. All lanes must
+        // participate in the reductions below, with zeros for invalid pixels.
+        for (int t = 0; t < batch_size; ++t) {
             bool valid = inside;
 
             const float4 conic_mu = conic_mu_batch[t];
